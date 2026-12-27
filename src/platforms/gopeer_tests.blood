@@ -1,0 +1,82 @@
+namespace updater.gopeer
+
+priv fn login(url: str, password: str) -> updater.Login {
+    updater.Login { url: url.clone(), username: "investor@example.com", password: password.clone(), timeout_ms: 8000 }
+}
+
+priv fn fixture(query: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    "file://${std.sys.Fs.resolve("tests/fixtures")?}/gopeer/my.gopeer.ca/auth/login.html$query"
+}
+
+test "the total is the last dollar amount in its table row" {
+    assert total_from_row("Total Account Value $$12,000.00 $$12,345.67")? == .Some(12345.67)
+    assert total_from_row("Total Account Value $$ 9.50")? == .Some(9.5)
+    assert total_from_row("Total Account Value pending")? is .None
+}
+
+test "without a table the total is the first amount after its label" {
+    assert total_from_page("Dashboard\ntotal account value\n\n$$ 1,000.25\nNet Income\n$$5.00")? == .Some(1000.25)
+    assert total_from_page("Total Account Value is shown below. ${"x".repeat(90)} $$1.00")? is .None
+    assert total_from_page("nothing here")? is .None
+}
+
+test "net deposits are the total less net income" {
+    let warnings: Vec<str> = []
+    assert net_deposits("Net Income\n$$1,234.56", 12345.67, mut warnings)? == .Some(11111.11)
+    assert net_deposits("Net Income -$$100.00", 900.0, mut warnings)? == .Some(1000.0)
+    assert warnings.is_empty()
+}
+
+test "net deposits are skipped with a warning when they cannot be trusted" {
+    let warnings: Vec<str> = []
+    assert net_deposits("no income shown", 100.0, mut warnings)? is .None
+    assert net_deposits("Net Income $$150.00", 100.0, mut warnings)? is .None
+    assert warnings == [
+        "Could not read Net Income from Gopeer dashboard; cost basis skipped.",
+        "Derived Gopeer net deposits -50.00 is not positive; cost basis skipped.",
+    ]
+}
+
+@tag("browser")
+test "signing in reads the total and net deposits from the dashboard table" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let balance = fetch_balance(login(fixture("")?, "p@ss \"word\""), updater.browser.test_options())?
+        assert balance.final_url.ends_with("/my.gopeer.ca/investor/dashboard.html")
+        assert balance.total_account_value == 12345.67
+        assert balance.net_deposits == .Some(11111.11)
+        assert balance.warnings.is_empty()
+    }
+}
+
+@tag("browser")
+test "a dashboard without a table still gives the total" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let balance = fetch_balance(login(fixture("?variant=cards")?, "p@ss \"word\""), updater.browser.test_options())?
+        assert balance.total_account_value == 12345.67
+        assert balance.net_deposits == .Some(11111.11)
+    }
+}
+
+@tag("browser")
+test "a dashboard without net income gives the total and a warning" {
+    provide { std.sys.Host, http.DnsLookup } {
+        // The wait for the missing figure is as long as the login's timeout, so keep it short.
+        let attempt = updater.Login { timeout_ms: 2500, ..login(fixture("?variant=no-income")?, "p@ss \"word\"") }
+        let balance = fetch_balance(attempt, updater.browser.test_options())?
+        assert balance.total_account_value == 12345.67
+        assert balance.net_deposits is .None
+        assert balance.warnings == ["Could not read Net Income from Gopeer dashboard; cost basis skipped."]
+    }
+}
+
+@tag("browser")
+test "a wrong password never reaches the dashboard" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let attempt = updater.Login { timeout_ms: 2500, ..login(fixture("")?, "wrong") }
+        let message = try { let _ = fetch_balance(attempt, updater.browser.test_options())?; "" } catch {
+            updater.Failure { message } => message
+        }
+        assert message.starts_with("Timed out after 2500ms waiting for the address to match /my\\.gopeer\\.ca/investor/dashboard/; it is \"file://")
+        assert message.ends_with("/my.gopeer.ca/auth/login.html\"")
+    }
+}

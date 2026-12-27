@@ -1,0 +1,148 @@
+namespace updater.gopeer
+
+pub struct Balance {
+    /// The address the browser ended on after signing in.
+    pub final_url: str
+    pub total_account_value: f64
+    /// Deposits minus withdrawals, used as the cost basis. `.None` when it could not be worked
+    /// out; `warnings` then says why.
+    pub net_deposits: Option<f64>
+    pub warnings: Vec<str>
+}
+
+priv fn username_fields() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("input[type='email']"),
+        updater.browser.Locator.css("input[name='email']"),
+        updater.browser.Locator.css("input[name='username']"),
+        updater.browser.Locator.css("input[autocomplete='username']"),
+    ]
+}
+
+priv fn password_fields() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("input[type='password']"),
+        updater.browser.Locator.css("input[name='password']"),
+        updater.browser.Locator.css("input[autocomplete='current-password']"),
+    ]
+}
+
+priv fn submit_buttons() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("button[type='submit']"),
+        updater.browser.Locator.css("input[type='submit']"),
+        updater.browser.Locator.css_with_text("button", "Log in"),
+        updater.browser.Locator.css_with_text("button", "Login"),
+        updater.browser.Locator.css_with_text("button", "Sign in"),
+    ]
+}
+
+/// The longest the dashboard's amounts may take to appear after their labels. The page shows
+/// "Net Income" first and fills in the figure a moment later.
+priv const FIGURES_WAIT_MS: u64 = 15000
+priv const FIGURES_POLL_MS: i64 = 250
+
+priv const NET_INCOME: str = r#"(?i)Net Income[\s\S]{0,80}?(-?)\$\s*([0-9,]+\.[0-9]{2})"#
+
+/// Signs in to Gopeer in a fresh browser and reads the investor dashboard.
+pub fn fetch_balance(login: updater.Login, options: updater.browser.LaunchOptions) -> Balance
+    needs {
+        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    }
+    fails { updater.Failure } {
+    let page = updater.browser.launch(options)?
+    defer updater.browser.Page.close(move page)
+    let timeout_ms = login.timeout_ms
+
+    page.goto(login.url, timeout_ms)?
+    page.fill_first_visible(username_fields(), login.username, timeout_ms)?
+    page.fill_first_visible(password_fields(), login.password, timeout_ms)?
+    page.click_first_visible(submit_buttons(), timeout_ms)?
+    page.wait_for_url(r#"my\.gopeer\.ca/investor/dashboard"#, timeout_ms)?
+
+    let total = read_total_account_value(mut page, timeout_ms)?
+    let warnings: Vec<str> = []
+    let page_text = text_with_net_income(mut page, timeout_ms)?
+    let net_deposits = net_deposits(page_text, total, mut warnings)?
+    Balance { final_url: page.url()?, total_account_value: total, net_deposits, warnings }
+}
+
+priv fn read_total_account_value(mut page: updater.browser.Page, timeout_ms: u64) -> f64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    page.wait_visible(updater.browser.Locator.text_containing("Total Account Value"), timeout_ms)?
+
+    let timer = std.time.Timer.start()
+    loop {
+        if total_shown(mut page, timeout_ms)? is .Some(total) { return total }
+        if timer.elapsed_ms() >= figures_wait_ms(timeout_ms) {
+            fail updater.Failure { message: "Could not extract Gopeer Total Account Value from dashboard." }
+        }
+        std.time.sleep(std.time.millis(FIGURES_POLL_MS))
+    }
+}
+
+/// The total the dashboard shows right now: from the "Total Account Value" table row, or
+/// else from the page text. `.None` while the amount is not there.
+priv fn total_shown(mut page: updater.browser.Page, timeout_ms: u64) -> Option<f64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let row = updater.browser.Locator.css_with_text("tr", "Total Account Value")
+    if page.count(row)? > 0 {
+        let row_text = updater.text.collapse_spaces(page.text_content(row)? ?? "")
+        if total_from_row(row_text)? is .Some(total) { return .Some(total) }
+    }
+    total_from_page(page.inner_text(updater.browser.Locator.css("body"), timeout_ms)?)?
+}
+
+/// The dashboard's text once it shows the Net Income amount. When the amount never comes,
+/// the text as it is when the wait runs out.
+priv fn text_with_net_income(mut page: updater.browser.Page, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    loop {
+        let page_text = page.inner_text(updater.browser.Locator.css("body"), timeout_ms)?
+        if updater.pattern.first(NET_INCOME, page_text)? is .Some(_) { return page_text }
+        if timer.elapsed_ms() >= figures_wait_ms(timeout_ms) { return page_text }
+        std.time.sleep(std.time.millis(FIGURES_POLL_MS))
+    }
+}
+
+priv fn figures_wait_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms < FIGURES_WAIT_MS { timeout_ms } else { FIGURES_WAIT_MS }
+}
+
+/// The last dollar amount in the "Total Account Value" table row.
+priv fn total_from_row(row_text: str) -> Option<f64> fails { updater.Failure } {
+    let amounts = updater.pattern.all(r#"\$\s*[0-9,]+\.[0-9]{2}"#, row_text)?
+    if amounts.is_empty() { return .None }
+    .Some(updater.currency.parse(amounts[amounts.len() - 1])?)
+}
+
+/// The first dollar amount within 80 characters after "Total Account Value", for a dashboard
+/// that does not use a table.
+priv fn total_from_page(page_text: str) -> Option<f64> fails { updater.Failure } {
+    let .Some(groups) = updater.pattern.first(r#"(?i)Total Account Value[\s\S]{0,80}?\$\s*([0-9,]+\.[0-9]{2})"#, page_text)? else {
+        return .None
+    }
+    .Some(updater.currency.parse(groups[1])?)
+}
+
+/// Gopeer defines its Simple Return as the change in account value relative to net deposits
+/// (deposits minus withdrawals), and shows Net Income on the dashboard. Net deposits are
+/// therefore the Total Account Value minus Net Income. A reason is added to `warnings` when
+/// the result is `.None`.
+priv fn net_deposits(page_text: str, total_account_value: f64, mut warnings: Vec<str>) -> Option<f64>
+    fails { updater.Failure } {
+    let .Some(groups) = updater.pattern.first(NET_INCOME, page_text)? else {
+        warnings.push("Could not read Net Income from Gopeer dashboard; cost basis skipped.")
+        return .None
+    }
+    let sign = if groups[1] == "-" { -1.0 } else { 1.0 }
+    let net_income = sign * updater.currency.parse(groups[2])?
+    let deposits = updater.currency.round_cents(total_account_value - net_income)
+    if deposits <= 0.0 {
+        warnings.push("Derived Gopeer net deposits ${updater.currency.fixed2(deposits)} is not positive; cost basis skipped.")
+        return .None
+    }
+    .Some(deposits)
+}

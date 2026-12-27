@@ -1,0 +1,142 @@
+namespace updater.mica
+
+pub struct Balance {
+    /// The address the browser ended on after signing in.
+    pub final_url: str
+    pub celi: f64
+    pub reer: f64
+    /// Net deposits to date, worked out from the transaction history. `.None` when they could
+    /// not be verified; `warnings` then says why.
+    pub celi_cost: Option<f64>
+    pub reer_cost: Option<f64>
+    pub warnings: Vec<str>
+}
+
+@derive(Copy)
+priv struct NamedBalances { celi: Option<f64>, reer: Option<f64> }
+
+priv fn username_fields() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("input#okta-signin-username"),
+        updater.browser.Locator.css("input[name='identifier']"),
+        updater.browser.Locator.css("input[name='username']"),
+        updater.browser.Locator.css("input[type='email']"),
+    ]
+}
+
+priv fn password_fields() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("input#okta-signin-password"),
+        updater.browser.Locator.css("input[name='credentials.passcode']"),
+        updater.browser.Locator.css("input[name='password']"),
+        updater.browser.Locator.css("input[type='password']"),
+    ]
+}
+
+priv fn submit_buttons() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("input#okta-signin-submit"),
+        updater.browser.Locator.css("button[type='submit']"),
+        updater.browser.Locator.css("input[type='submit']"),
+    ]
+}
+
+priv fn login_error_boxes() -> Vec<updater.browser.Locator> {
+    [
+        updater.browser.Locator.css("[data-se='o-form-error-container']"),
+        updater.browser.Locator.css(".o-form-error-container"),
+        updater.browser.Locator.css(".okta-form-infobox-error"),
+    ]
+}
+
+/// Signs in to the MICA portal in a fresh browser, reads the CELI and REER balances from the
+/// account summary, and works out each account's cost basis.
+pub fn fetch_balance(login: updater.Login, options: updater.browser.LaunchOptions) -> Balance
+    needs {
+        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    }
+    fails { updater.Failure } {
+    let page = updater.browser.launch(options)?
+    defer updater.browser.Page.close(move page)
+    let timeout_ms = login.timeout_ms
+
+    page.goto(login.url, timeout_ms)?
+    page.fill_first_visible(username_fields(), login.username, timeout_ms)?
+    page.fill_first_visible(password_fields(), login.password, timeout_ms)?
+    page.click_first_visible(submit_buttons(), timeout_ms)?
+
+    let arrived = try { page.wait_for_url(r#"(client|advisors|admin)\.portailmica\.com"#, timeout_ms)?; true } catch {
+        updater.Failure { .. } => false
+    }
+    if !arrived {
+        let current = page.url()?
+        if current.contains("id.portailmica.com") {
+            let extra = match first_visible_text(mut page, login_error_boxes())? {
+                .Some(text) => " Error from login page: \"$text\"."
+                .None => ""
+            }
+            fail updater.Failure { message: "MICA login did not complete. The flow is still on id.portailmica.com.$extra" }
+        }
+        fail updater.Failure { message: "MICA login did not complete. Final URL was \"$current\"." }
+    }
+
+    let final_url = page.url()?
+    let rows = updater.browser.Locator.css("mat-row, tr")
+    page.wait_visible(rows, timeout_ms)?
+    let balances = named_balances(page.all_text_contents(rows)?)?
+    let .Some(celi) = balances.celi else { fail missing_balances(balances) }
+    let .Some(reer) = balances.reer else { fail missing_balances(balances) }
+
+    let cost = cost_basis(mut page, timeout_ms)?
+    Balance { final_url, celi, reer, celi_cost: cost.celi, reer_cost: cost.reer, warnings: cost.warnings }
+}
+
+priv fn missing_balances(balances: NamedBalances) -> updater.Failure {
+    updater.Failure {
+        message: "Could not extract both CELI and REER from MICA dashboard. Extracted CELI=${shown(balances.celi)}, REER=${shown(balances.reer)}."
+    }
+}
+
+priv fn shown(amount: Option<f64>) -> str {
+    match amount {
+        .Some(value) => updater.currency.fixed2(value)
+        .None => "none"
+    }
+}
+
+/// The CELI and REER balances from the summary rows: for each account, the last amount in the
+/// first row that names it.
+priv fn named_balances(row_texts: [str]) -> NamedBalances fails { updater.Failure } {
+    let celi: Option<f64> = .None
+    let reer: Option<f64> = .None
+    for raw_row in row_texts {
+        let row = updater.text.collapse_spaces(raw_row)
+        if row.is_empty() { continue }
+        let amounts = updater.pattern.all(r#"-?[0-9][0-9\s.,]*[0-9]\s*\$"#, row)?
+        if amounts.is_empty() { continue }
+        let last = amounts[amounts.len() - 1]
+
+        let label = updater.text.fold(row)
+        if label.contains("CELI") && celi is .None {
+            celi = .Some(updater.currency.parse(last)?)
+        } else if label.contains("REER") && reer is .None {
+            reer = .Some(updater.currency.parse(last)?)
+        }
+    }
+    NamedBalances { celi, reer }
+}
+
+/// The trimmed text of the first of `boxes` that is showing.
+priv fn first_visible_text(mut page: updater.browser.Page, boxes: [updater.browser.Locator]) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    for box in boxes {
+        if page.is_visible(box)? {
+            return match page.text_content(box)? {
+                .Some(text) => .Some(updater.text.trim(text))
+                .None => .None
+            }
+        }
+    }
+    .None
+}

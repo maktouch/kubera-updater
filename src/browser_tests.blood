@@ -1,0 +1,178 @@
+namespace updater.browser
+
+// These tests start a real headless Chrome and open pages from `tests/fixtures`. Run them
+// from the repository root. `blood test --skip-tag browser` leaves them out.
+
+priv fn fixture(relative: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    "file://${std.sys.Fs.resolve("tests/fixtures")?}/$relative"
+}
+
+/// The launch options every browser test uses: the defaults, plus `BROWSER_NO_SANDBOX` and
+/// `BROWSER_PATH` from the environment, so the tests run on the hosts the worker runs on.
+pub fn test_options() -> LaunchOptions needs { std.sys.Env } {
+    let no_sandbox = match std.sys.Env.var_non_empty("BROWSER_NO_SANDBOX") {
+        .Some(value) => {
+            let lower = std.text.lower(value)
+            !(lower == "0" || lower == "false" || lower == "no")
+        }
+        .None => false
+    }
+    LaunchOptions { no_sandbox: no_sandbox, executable: std.sys.Env.var_non_empty("BROWSER_PATH") }
+}
+
+priv fn problem(mut page: Page, target: Locator) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try { page.click(target, 600)?; "" } catch { updater.Failure { message } => message }
+}
+
+@tag("browser")
+test "a page opens and its address and text can be read" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        page.goto(fixture("elements/index.html")?, 10000)?
+
+        assert page.url()?.ends_with("/tests/fixtures/elements/index.html")
+        assert page.inner_text(Locator.css("h1"), 1000)? == "Elements"
+        // Displayed text leaves the hidden span out; the document's own text keeps it.
+        assert page.inner_text(Locator.css("#notes"), 1000)? == "Total Account Value: $$1,234.56"
+        assert page.text_content(Locator.css("#notes"))?.unwrap_or("").contains("secret")
+        assert page.text_content(Locator.css("#nothing"))? is .None
+        assert page.count(Locator.css("tr.row"))? == 2
+        assert page.all_text_contents(Locator.css("tr.row td"))? == ["A1", " A 2 ", "B1", "B2"]
+        assert page.cell_texts("tr.row", "td")? == [["A1", "A 2"], ["B1", "B2"]]
+    }
+}
+
+@tag("browser")
+test "visibility follows what the page shows" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        page.goto(fixture("elements/index.html")?, 10000)?
+
+        assert page.is_visible(Locator.css("#name"))?
+        assert !page.is_visible(Locator.css("#ghost"))?
+        assert !page.is_visible(Locator.css("#nothing"))?
+        // `#late` is added 400 ms after load.
+        assert page.becomes_visible(Locator.css("#late"), 5000)?
+        assert !page.becomes_visible(Locator.css("#ghost"), 300)?
+
+        let chosen = page.first_visible([Locator.css("#nothing"), Locator.css("#ghost"), Locator.css("#plain")], 3000)?
+        assert chosen is .Some(_)
+        assert page.first_visible([Locator.css("#nothing")], 1000)? is .None
+    }
+}
+
+@tag("browser")
+test "text locators pick the innermost element" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        page.goto(fixture("elements/index.html")?, 10000)?
+
+        // The page title is also "Comptes"; text in the document head never matches.
+        assert page.count(Locator.text("Comptes"))? == 1
+        assert page.count(Locator.text("comptes"))? == 0
+        assert page.count(Locator.text("Transactions"))? == 1
+        assert page.count(Locator.text_containing("total account value"))? == 1
+        assert page.count(Locator.text_matching("Transactions \\(\\d+\\)"))? == 1
+        assert page.count(Locator.text("Solde total"))? == 1
+        // A pattern sees the page's own spacing; exact and contained text see it collapsed.
+        assert page.count(Locator.text_matching("CELI \\(SM"))? == 0
+        assert page.count(Locator.text_matching("CELI\\s+\\(SM"))? == 1
+        assert page.count(Locator.text("CELI (SM1)"))? == 1
+        assert page.count(Locator.css_with_text("button", "log in"))? == 1
+        assert page.count(Locator.css_with_text("tr", "b2"))? == 1
+
+        page.click(Locator.text("Comptes"), 3000)?
+        page.wait_for_url("/comptes", 3000)?
+        assert page.url()?.ends_with("#/comptes")
+    }
+}
+
+@tag("browser")
+test "fill replaces the field's content and fires the page's input handlers" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        page.goto(fixture("elements/index.html")?, 10000)?
+
+        let value = "p@ss \"word\" \\ é $$ 'x'"
+        page.fill(Locator.css("#name"), value, 3000)?
+        assert page.inner_text(Locator.css("#typed"), 1000)? == "typed:$value"
+
+        page.fill(Locator.css("#name"), "", 3000)?
+        assert page.inner_text(Locator.css("#typed"), 1000)? == "typed:"
+
+        let refused = try { page.fill(Locator.css("#frozen"), "x", 500)?; "" } catch { updater.Failure { message } => message }
+        assert refused == "Timed out after 500ms filling \"#frozen\": the field is disabled"
+    }
+}
+
+@tag("browser")
+test "click presses the element once, scrolling to it when needed" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        page.goto(fixture("elements/index.html")?, 10000)?
+
+        page.click(Locator.css("#plain"), 3000)?
+        assert page.inner_text(Locator.css("#clicks"), 1000)? == "1 plain"
+        page.click(Locator.css_with_text("button", "Log in"), 3000)?
+        assert page.inner_text(Locator.css("#clicks"), 1000)? == "2 login"
+        // `#far` sits below a 3000px spacer.
+        page.click(Locator.css("#far"), 3000)?
+        assert page.inner_text(Locator.css("#clicks"), 1000)? == "3 far"
+
+        assert page.is_disabled(Locator.css("#off"), 1000)?
+        assert !page.is_disabled(Locator.css("#plain"), 1000)?
+        assert problem(mut page, Locator.css("#off")) == "Timed out after 600ms clicking \"#off\": the element is disabled"
+        assert problem(mut page, Locator.css("#ghost")) == "Timed out after 600ms clicking \"#ghost\": the element is hidden"
+        assert problem(mut page, Locator.css("#nothing")) == "Timed out after 600ms clicking \"#nothing\": the element is missing"
+    }
+}
+
+@tag("browser")
+test "click waits for whatever covers the element to go away" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        // With `?cover` the page is under an overlay for its first 600 ms.
+        page.goto("${fixture("elements/index.html")?}?cover", 10000)?
+        page.click(Locator.css("#plain"), 5000)?
+        assert page.inner_text(Locator.css("#clicks"), 1000)? == "1 plain"
+    }
+}
+
+@tag("browser")
+test "waiting for an address that never comes names where the page is" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        page.goto(fixture("elements/index.html")?, 10000)?
+        let message = try { page.wait_for_url("/dashboard", 400)?; "" } catch { updater.Failure { message } => message }
+        assert message.starts_with("Timed out after 400ms waiting for the address to match //dashboard/; it is \"file://")
+    }
+}
+
+@tag("browser")
+test "opening an address that cannot load fails with the browser's reason" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let page = launch(test_options())?
+        defer Page.close(move page)
+        let message = try { page.goto("file:///nonexistent/kubera-updater.html", 5000)?; "" } catch { updater.Failure { message } => message }
+        assert message == "Could not open file:///nonexistent/kubera-updater.html: net::ERR_FILE_NOT_FOUND"
+    }
+}
+
+test "a missing browser executable is reported before anything starts" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let message = try {
+            let page = launch(LaunchOptions { executable: .Some("/nonexistent/chrome") })?
+            Page.close(move page)
+            ""
+        } catch { updater.Failure { message } => message }
+        assert message == "BROWSER_PATH is \"/nonexistent/chrome\", which is not an executable."
+    }
+}

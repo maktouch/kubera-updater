@@ -1,0 +1,92 @@
+namespace updater.config
+
+priv fn complete() -> Map<str, str> {
+    let values = Map.new<str, str>()
+    for name in ["KUBERA_API_KEY", "KUBERA_SECRET", "MICA_USERNAME", "MICA_PASSWORD", "GOPEER_USERNAME", "GOPEER_PASSWORD"] {
+        values.insert(name.clone(), "x-$name")
+    }
+    values
+}
+
+priv fn problem(values: Map<str, str>) -> str {
+    try { let _ = from_values(values)?; "" } catch { updater.Failure { message } => message }
+}
+
+test "defaults apply when only the credentials are set" {
+    let config = from_values(complete())?
+    assert config.kubera_api_key == "x-KUBERA_API_KEY"
+    assert config.kubera_portfolio_id is .None
+    assert config.mica_login_url == DEFAULT_MICA_LOGIN_URL
+    assert config.gopeer_login_url == DEFAULT_GOPEER_LOGIN_URL
+    assert config.browser_timeout_ms == 45000
+    assert config.browser_headless
+    assert !config.browser_no_sandbox
+    assert config.browser_path is .None
+}
+
+test "an empty portfolio id counts as unset" {
+    let values = complete()
+    values.insert("KUBERA_PORTFOLIO_ID", "  ")
+    assert from_values(values)?.kubera_portfolio_id is .None
+    values.insert("KUBERA_PORTFOLIO_ID", " abc ")
+    assert from_values(values)?.kubera_portfolio_id == .Some("abc")
+}
+
+test "missing and empty credentials are all reported together" {
+    let values = complete()
+    values.insert("KUBERA_SECRET", "")
+    let _ = values.remove("MICA_PASSWORD")
+    let message = problem(values)
+    assert message.starts_with("Invalid environment configuration: ")
+    assert message.contains("KUBERA_SECRET is required")
+    assert message.contains("MICA_PASSWORD is required")
+    assert !message.contains("KUBERA_API_KEY")
+}
+
+test "the old PLAYWRIGHT_TIMEOUT_MS name still sets the timeout" {
+    let values = complete()
+    values.insert("PLAYWRIGHT_TIMEOUT_MS", "1500")
+    assert from_values(values)?.browser_timeout_ms == 1500
+    values.insert("BROWSER_TIMEOUT_MS", "2500")
+    assert from_values(values)?.browser_timeout_ms == 2500
+}
+
+test "a timeout that is not a positive whole number is refused" {
+    for bad in ["0", "-5", "soon", "1.5"] {
+        let values = complete()
+        values.insert("BROWSER_TIMEOUT_MS", bad.clone())
+        assert problem(values).contains("BROWSER_TIMEOUT_MS must be a positive whole number")
+    }
+}
+
+test "flags are off only for 0, false and no" {
+    for off in ["0", "false", "FALSE", "No"] {
+        let values = complete()
+        values.insert("BROWSER_HEADLESS", off.clone())
+        assert !from_values(values)?.browser_headless
+    }
+    for on in ["1", "true", "yes", ""] {
+        let values = complete()
+        values.insert("BROWSER_HEADLESS", on.clone())
+        assert from_values(values)?.browser_headless
+    }
+}
+
+test "a login URL must be a URL" {
+    let values = complete()
+    values.insert("MICA_LOGIN_URL", "not a url")
+    assert problem(values).contains("MICA_LOGIN_URL must be a URL")
+    values.insert("MICA_LOGIN_URL", "http://localhost:8080/login")
+    assert from_values(values)?.mica_login_url == "http://localhost:8080/login"
+}
+
+test "parse_dotenv reads plain, quoted, exported and commented lines" {
+    let values = parse_dotenv("# comment\n\nA=1\nexport B = two words \nC=\"x # y\\nz\"\nD='single $$quoted'\nE=value # trailing\nF=\nnot a pair\n")
+    assert values.lookup("A") == .Some("1")
+    assert values.lookup("B") == .Some("two words")
+    assert values.lookup("C") == .Some("x # y\nz")
+    assert values.lookup("D") == .Some("single $$quoted")
+    assert values.lookup("E") == .Some("value")
+    assert values.lookup("F") == .Some("")
+    assert values.len() == 6
+}

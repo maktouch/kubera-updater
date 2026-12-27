@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Dashboard</title></head>
+<body>
+<div id="root">Loading…</div>
+<script>
+  const variant = new URLSearchParams(location.search).get('variant') || 'table';
+  setTimeout(() => {
+    // As on the real dashboard, the labels come first and the card amounts a moment later.
+    const netIncome = variant === 'no-income' ? '' : `
+      <section class="card"><h3>Net Income</h3><div class="amount" data-late="$1,234.56"></div></section>`;
+    const total = variant === 'cards'
+      ? `<section class="card"><h3>Total Account Value</h3><div class="amount" data-late="$ 12,345.67"></div></section>`
+      : `<table><tbody>
+           <tr><td>Available Cash</td><td>$345.67</td></tr>
+           <tr><td>Total Account Value</td><td>$12,000.00</td><td>$12,345.67</td></tr>
+         </tbody></table>`;
+    document.getElementById('root').innerHTML = `<h1>Investor dashboard</h1>${total}${netIncome}`;
+    setTimeout(() => {
+      for (const late of document.querySelectorAll('[data-late]')) late.textContent = late.dataset.late;
+    }, 800);
+  }, 300);
+</script>
+</body>
+</html>

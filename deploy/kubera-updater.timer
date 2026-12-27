@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the Kubera updater every day at 6 PM Montreal time
+
+[Timer]
+OnCalendar=*-*-* 18:00:00 America/Toronto
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Sync MICA and Gopeer balances to Kubera
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/docker run --rm --name kubera-updater --init --shm-size=1g \
+    --env-file /opt/kubera-updater/.env kubera-updater:latest
+# If systemd gives up on a hung run, make sure the container goes with it.
+ExecStopPost=/bin/sh -c '/usr/bin/docker rm -f kubera-updater >/dev/null 2>&1 || true'
+TimeoutStartSec=30min

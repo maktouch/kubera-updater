@@ -1,0 +1,164 @@
+namespace updater.mica
+
+priv fn login(password: str, timeout_ms: u64) -> updater.Login needs { std.sys.Fs } fails { std.sys.IoError } {
+    updater.Login {
+        url: "file://${std.sys.Fs.resolve("tests/fixtures")?}/mica/portailmica.com/login.html"
+        username: "investor"
+        password: password.clone()
+        timeout_ms
+    }
+}
+
+priv fn transaction(account: Account, code: str, kind: str, units: f64, net: f64) -> Transaction {
+    Transaction { date: "2024-01-10", account, code: code.clone(), kind: kind.clone(), units, net }
+}
+
+priv fn holdings(cash: f64, code: str, units: f64) -> Holdings {
+    let units_by_code = Map.new<str, f64>()
+    units_by_code.insert(code.clone(), units)
+    Holdings { cash, units_by_code }
+}
+
+/// A CELI history whose units add up to 110 of FND100 and whose deposits are 1100.00.
+priv fn celi_history() -> Vec<Transaction> {
+    [
+        transaction(.Celi, "FND100", "Achat brut", 100.0, 1000.0),
+        transaction(.Celi, "FND100", "Distribution réinvestie", 12.0, 120.0),
+        transaction(.Celi, "FND100", "Frais de gestion", -2.0, -20.0),
+        transaction(.Celi, "FND100", "Distribution en espèces", 0.0, 50.0),
+    ]
+}
+
+test "summary rows give the last amount of the first row naming each account" {
+    let balances = named_balances([
+        "Compte Valeur",
+        "  CELI (SM12345)\n Fonds  1\u{202F}000,00\u{00A0}$$  1\u{202F}384,56\u{00A0}$$ ",
+        "Reér (SM67890) Fonds 4 600,00 $$",
+        "CELI (SM99999) 1,00 $$",
+        "Total 5 984,56 $$",
+        "",
+    ])?
+    assert balances.celi == .Some(1384.56)
+    assert balances.reer == .Some(4600.0)
+}
+
+test "a summary without one of the accounts leaves it empty" {
+    let balances = named_balances(["CELI (SM12345) 10,00 $$", "REER en attente"])?
+    assert balances.celi == .Some(10.0)
+    assert balances.reer is .None
+    assert missing_balances(balances).message == "Could not extract both CELI and REER from MICA dashboard. Extracted CELI=10.00, REER=none."
+}
+
+test "deposits are buys less sells and cash distributions, plus cash on hand" {
+    assert deposits(celi_history(), 150.0) == 1100.0
+    assert deposits([
+        transaction(.Reer, "FND200", "Achat brut", 50.0, 5000.0),
+        transaction(.Reer, "FND200", "Vente brute", -5.0, -500.0),
+    ], 0.0) == 4500.0
+    assert deposits([], 12.345) == 12.35
+}
+
+test "units reconcile when purchases, reinvestments, fees and sales add up to the holding" {
+    assert reconcile_units(celi_history(), holdings(150.0, "FND100", 110.0)).is_empty()
+    assert reconcile_units(celi_history(), holdings(150.0, "FND100", 110.005)).is_empty()
+}
+
+test "a fund that does not add up is named with both figures" {
+    assert reconcile_units(celi_history(), holdings(0.0, "FND100", 120.0)) == ["FND100: held 120.0000 but transactions sum to 110.0000."]
+    // A fund held but never traded, and one traded but no longer listed, are both off.
+    assert reconcile_units(celi_history(), holdings(0.0, "FND300", 5.0)) == [
+        "FND100: held 0.0000 but transactions sum to 110.0000.",
+        "FND300: held 5.0000 but transactions sum to 0.0000.",
+    ]
+}
+
+test "an unknown transaction type stops the reconciliation" {
+    let history = celi_history()
+    history.push(Transaction { date: "2024-06-01", account: .Celi, code: "FND100", kind: "Transfert", units: 1.0, net: 1.0 })
+    assert reconcile_units(history, holdings(0.0, "FND100", 110.0)) == ["Unknown transaction type \"Transfert\" on 2024-06-01."]
+}
+
+test "an account's cost is skipped with a warning when it cannot be verified" {
+    let warnings: Vec<str> = []
+    let history = celi_history()
+    history.push(transaction(.Reer, "FND200", "Achat brut", 50.0, 5000.0))
+
+    assert account_cost(.Celi, .Some(holdings(150.0, "FND100", 110.0)), history, mut warnings) == .Some(1100.0)
+    assert account_cost(.Reer, .Some(holdings(0.0, "FND200", 50.0)), history, mut warnings) == .Some(5000.0)
+    assert warnings.is_empty()
+
+    assert account_cost(.Celi, .None, history, mut warnings) is .None
+    assert account_cost(.Reer, .Some(holdings(0.0, "FND200", 45.0)), history, mut warnings) is .None
+    assert warnings == [
+        "CELI: could not read holdings page; cost basis skipped.",
+        "REER: unit reconciliation failed, cost basis skipped. FND200: held 45.0000 but transactions sum to 50.0000.",
+    ]
+}
+
+test "holdings rows split into cash and units per fund" {
+    let read = holdings_from_rows([
+        ["Fonds", "Code"],
+        ["Marché monétaire", "sm can", "150,0000", "1,00 $$", "150,00 $$"],
+        ["Fonds hypothécaire", "FND100", "100,5", "11,22 $$", "1 234,56 $$"],
+        ["Fonds hypothécaire (série B)", "FND100", "9,5", "11,22 $$", "100,00 $$"],
+    ])?
+    let .Some(found) = read else { fail updater.Failure { message: "no holdings" } }
+    assert found.cash == 150.0
+    assert found.units_by_code.lookup("FND100") == .Some(110.0)
+    assert found.units_by_code.len() == 1
+    assert holdings_from_rows([["too", "short"]])? is .None
+}
+
+test "the plan page must name the account before its plan information" {
+    assert shows_account("Comptes\nCELI (SM12345)\nInformation du plan\n...", .Celi)?
+    assert shows_account("REÉR (SM67890) Information du plan", .Reer)?
+    assert shows_account("REER  (SM67890)\nInformation du plan", .Reer)?
+    assert !shows_account("CELI (SM12345)\nChargement", .Celi)?
+    assert !shows_account("Information du plan\nCELI (SM12345)", .Celi)?
+    assert !shows_account("REÉR (SM67890) Information du plan", .Celi)?
+}
+
+test "transaction rows are read once each and only for the two accounts" {
+    let seen = Set.new<str>()
+    let found: Vec<Transaction> = []
+    let buy: Vec<str> = ["2024-01-10", "CELI (SM12345)", "FND100", "Achat brut", "10,00 $$", "100,0000", "1 000,00 $$", "0,00 $$", "0,00 $$", "1 000,00 $$"]
+    let sale: Vec<str> = ["2024-05-10", "Reér (SM67890)", "FND200", "Vente brute", "100,00 $$", "-5,0000", "-500,00 $$", "0,00 $$", "0,00 $$", "-500,00 $$"]
+    let other: Vec<str> = ["2024-05-11", "FERR (SM11111)", "FND200", "Achat brut", "1,00 $$", "1,0000", "1,00 $$", "0,00 $$", "0,00 $$", "1,00 $$"]
+    add_transactions([buy.clone(), sale.clone(), other, ["short"]], mut seen, mut found)?
+    add_transactions([buy, sale], mut seen, mut found)?
+
+    assert found.len() == 2
+    assert found[0].account == Account.Celi
+    assert found[0].kind == "Achat brut"
+    assert found[0].net == 1000.0
+    assert found[1].account == Account.Reer
+    assert found[1].code == "FND200"
+    assert found[1].net == -500.0
+    // Four-decimal units read as whole numbers on both sides of the reconciliation.
+    assert found[0].units == 1000000.0
+    assert found[1].units == -50000.0
+}
+
+@tag("browser")
+test "signing in reads both balances and both cost bases" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let balance = fetch_balance(login("correct horse", 8000)?, updater.browser.test_options())?
+        assert balance.final_url.ends_with("/client.portailmica.com/index.html")
+        assert balance.celi == 1384.56
+        assert balance.reer == 4600.0
+        assert balance.celi_cost == .Some(1100.0)
+        assert balance.reer_cost == .Some(4500.0)
+        assert balance.warnings.is_empty()
+    }
+}
+
+@tag("browser")
+test "a refused sign-in reports the error the login page shows" {
+    provide { std.sys.Host, http.DnsLookup } {
+        let attempt = login("wrong", 2500)?
+        let message = try { let _ = fetch_balance(attempt, updater.browser.test_options())?; "" } catch {
+            updater.Failure { message } => message
+        }
+        assert message == "MICA login did not complete. The flow is still on id.portailmica.com. Error from login page: \"Impossible de se connecter\"."
+    }
+}

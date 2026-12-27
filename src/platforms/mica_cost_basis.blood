@@ -1,0 +1,264 @@
+/// MICA does not show a book cost. It is worked out from the full transaction history:
+/// deposits are the only outside source of cash, so for each account
+///
+///   deposits = buys - sells - cash distributions + current cash balance
+///
+/// Fees and reinvested distributions are settled in units and never touch cash.
+///
+/// To guard against MICA cutting its history short, units are reconciled: for every fund,
+/// bought - sold + reinvested + fee redemptions must equal the units held today. When that
+/// fails, the account gets no cost basis and a warning instead.
+namespace updater.mica
+
+priv const BUY_TYPE: str = "ACHAT BRUT"
+priv const SELL_TYPE: str = "VENTE BRUTE"
+priv const CASH_DISTRIBUTION_TYPE: str = "DISTRIBUTION EN ESPECES"
+priv const REINVESTED_DISTRIBUTION_TYPE: str = "DISTRIBUTION REINVESTIE"
+priv const FEE_TYPE: str = "FRAIS"
+/// The fund code of the cash position in an account.
+priv const CASH_CODE: str = "SM CAN"
+priv const UNIT_TOLERANCE: f64 = 0.01
+priv const MAX_TRANSACTION_PAGES: u64 = 200
+priv const NEXT_PAGE_BUTTON: str = "button.mat-mdc-paginator-navigation-next, button.mat-paginator-navigation-next, button[aria-label*='uivante']"
+
+@derive(Copy, Eq)
+priv enum Account { Celi, Reer }
+
+priv fn Account.label(account: Account) -> str {
+    match account {
+        .Celi => "CELI"
+        .Reer => "REER"
+    }
+}
+
+priv struct Transaction {
+    date: str
+    account: Account
+    /// The fund code.
+    code: str
+    /// The transaction type as the page words it, such as "Achat brut".
+    kind: str
+    units: f64
+    net: f64
+}
+
+priv struct Holdings {
+    cash: f64
+    units_by_code: Map<str, f64>
+}
+
+priv struct CostBasis {
+    celi: Option<f64>
+    reer: Option<f64>
+    warnings: Vec<str>
+}
+
+/// Reads both accounts' holdings and the whole transaction history, and returns the net
+/// deposits of each account whose units reconcile.
+priv fn cost_basis(mut page: updater.browser.Page, timeout_ms: u64) -> CostBasis
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let celi_holdings = read_holdings(mut page, .Celi, timeout_ms)?
+    let reer_holdings = read_holdings(mut page, .Reer, timeout_ms)?
+    let transactions = read_all_transactions(mut page, timeout_ms)?
+
+    let warnings: Vec<str> = []
+    let celi = account_cost(.Celi, celi_holdings, transactions, mut warnings)
+    let reer = account_cost(.Reer, reer_holdings, transactions, mut warnings)
+    CostBasis { celi, reer, warnings }
+}
+
+priv fn account_cost(account: Account, holdings: Option<Holdings>, transactions: [Transaction], mut warnings: Vec<str>) -> Option<f64> {
+    let .Some(held) = holdings else {
+        warnings.push("${account.label()}: could not read holdings page; cost basis skipped.")
+        return .None
+    }
+    let own = [transaction.clone() for transaction in transactions if transaction.account == account]
+    let problems = reconcile_units(own, held)
+    if !problems.is_empty() {
+        warnings.push("${account.label()}: unit reconciliation failed, cost basis skipped. ${std.text.join(problems, " ")}")
+        return .None
+    }
+    .Some(deposits(own, held.cash))
+}
+
+priv fn deposits(transactions: [Transaction], cash: f64) -> f64 {
+    let total = cash
+    for transaction in transactions {
+        let kind = normalize(transaction.kind)
+        if kind.starts_with(BUY_TYPE) {
+            total = total + transaction.net
+        } else if kind.starts_with(SELL_TYPE) {
+            total = total - transaction.net.abs()
+        } else if kind.starts_with(CASH_DISTRIBUTION_TYPE) {
+            total = total - transaction.net
+        }
+    }
+    updater.currency.round_cents(total)
+}
+
+/// What stops the transactions from adding up to the units held: one sentence per fund that
+/// is off by more than `UNIT_TOLERANCE`, or a single sentence for a transaction type this
+/// code does not know. Empty when everything reconciles.
+priv fn reconcile_units(transactions: [Transaction], holdings: Holdings) -> Vec<str> {
+    let computed = Map.new<str, f64>()
+    for transaction in transactions {
+        let kind = normalize(transaction.kind)
+        let delta = if kind.starts_with(BUY_TYPE) || kind.starts_with(REINVESTED_DISTRIBUTION_TYPE) || kind.starts_with(FEE_TYPE) {
+            transaction.units
+        } else if kind.starts_with(SELL_TYPE) {
+            -transaction.units.abs()
+        } else if kind.starts_with(CASH_DISTRIBUTION_TYPE) {
+            0.0
+        } else {
+            return ["Unknown transaction type \"${transaction.kind}\" on ${transaction.date}."]
+        }
+        computed.insert(transaction.code.clone(), (computed.lookup(transaction.code) ?? 0.0) + delta)
+    }
+
+    let codes: Vec<str> = [code.clone() for code in computed.keys_view()]
+    for code in holdings.units_by_code.keys_view() {
+        if !codes.contains(code) { codes.push(code.clone()) }
+    }
+
+    let problems: Vec<str> = []
+    for code in codes {
+        let expected = holdings.units_by_code.lookup(code) ?? 0.0
+        let actual = computed.lookup(code) ?? 0.0
+        if (expected - actual).abs() > UNIT_TOLERANCE {
+            problems.push("$code: held ${fixed4(expected)} but transactions sum to ${fixed4(actual)}.")
+        }
+    }
+    problems
+}
+
+/// Opens the account's page under "Comptes" and reads its holdings table. `.None` when the
+/// page that opened is not that account's, or lists nothing.
+priv fn read_holdings(mut page: updater.browser.Page, account: Account, timeout_ms: u64) -> Option<Holdings>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    page.click(updater.browser.Locator.text("Comptes"), timeout_ms)?
+    page.wait_for_url("/comptes", timeout_ms)?
+
+    // The portal writes the card as " CELI  (SM12345) ", and has spelled the other account
+    // both "REER" and "REÉR".
+    let card = updater.browser.Locator.text_matching(if account is .Celi { r#"CELI\s+\(SM"# } else { r#"RE[EÉ]R\s+\(SM"# })
+    page.wait_visible(card, timeout_ms)?
+    page.click(card, timeout_ms)?
+    page.wait_visible(updater.browser.Locator.css("mat-row"), timeout_ms)?
+    std.time.sleep(std.time.millis(1500))
+
+    let heading = page.inner_text(updater.browser.Locator.css("body"), timeout_ms)?
+    if !shows_account(heading, account)? { return .None }
+    holdings_from_rows(page.cell_texts("mat-row", "mat-cell")?)?
+}
+
+/// Whether `page_text` is the plan page of `account`: it names the account with its code, as
+/// in "CELI (SM12345)", and "Information du plan" follows that code.
+priv fn shows_account(page_text: str, account: Account) -> bool fails { updater.Failure } {
+    let named = if account is .Celi { r#"CELI\s+\((SM[0-9]+)\)"# } else { r#"RE[EÉ]R\s+\((SM[0-9]+)\)"# }
+    let .Some(groups) = updater.pattern.first(named, page_text)? else { return false }
+    let at = page_text.find("(${groups[1]})") ?? return false
+    page_text[at..page_text.len()].contains("Information du plan")
+}
+
+/// Holdings from table rows of at least five cells: fund name, code, units, price, value.
+/// The cash row adds its value to `cash`; every other row adds its units under its code.
+priv fn holdings_from_rows(rows: [Vec<str>]) -> Option<Holdings> fails { updater.Failure } {
+    let units_by_code = Map.new<str, f64>()
+    let cash = 0.0
+    let saw_any_row = false
+    for cells in rows {
+        if cells.len() < 5 { continue }
+        saw_any_row = true
+        let code = cells[1]
+        if normalize(code) == CASH_CODE {
+            cash = cash + updater.currency.parse(cells[4])?
+        } else {
+            units_by_code.insert(code.clone(), (units_by_code.lookup(code) ?? 0.0) + updater.currency.parse(cells[2])?)
+        }
+    }
+    if saw_any_row { .Some(Holdings { cash, units_by_code }) } else { .None }
+}
+
+/// Reads every page of the "Transactions" table, following its paginator.
+priv fn read_all_transactions(mut page: updater.browser.Page, timeout_ms: u64) -> Vec<Transaction>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    page.click(updater.browser.Locator.text("Transactions"), timeout_ms)?
+    page.wait_for_url("/transactions", timeout_ms)?
+    page.wait_visible(updater.browser.Locator.css("mat-row"), timeout_ms)?
+    std.time.sleep(std.time.millis(1500))
+
+    let transactions: Vec<Transaction> = []
+    let seen = Set.new<str>()
+    let next = updater.browser.Locator.css(NEXT_PAGE_BUTTON)
+    for _ in 0..MAX_TRANSACTION_PAGES {
+        let rows = page.cell_texts("mat-row", "mat-cell")?
+        add_transactions(rows, mut seen, mut transactions)?
+
+        let paginator = page.inner_text(updater.browser.Locator.css("mat-paginator"), timeout_ms)?
+        let .Some(position) = updater.pattern.first("Page ([0-9]+) sur ([0-9]+)", paginator)? else { break }
+        if position[1] == position[2] { break }
+        if page.is_disabled(next, timeout_ms)? { break }
+
+        let first_row_before = first_row_key(rows)
+        page.click(next, timeout_ms)?
+        wait_for_other_rows(mut page, first_row_before, timeout_ms)?
+        std.time.sleep(std.time.millis(500))
+    }
+    transactions
+}
+
+/// Adds the CELI and REER transactions among `rows` that were not seen before. A row has at
+/// least ten cells: date, account, fund code and type first, units sixth, net amount tenth.
+priv fn add_transactions(rows: [Vec<str>], mut seen: Set<str>, mut transactions: Vec<Transaction>)
+    fails { updater.Failure } {
+    for cells in rows {
+        if cells.len() < 10 { continue }
+        if !seen.insert(std.text.join(cells, "|")) { continue }
+
+        let holder = normalize(cells[1])
+        let account = if holder.starts_with("CELI") {
+            Account.Celi
+        } else if holder.starts_with("REER") {
+            Account.Reer
+        } else {
+            continue
+        }
+        transactions.push(Transaction {
+            date: cells[0].clone()
+            account
+            code: cells[2].clone()
+            kind: cells[3].clone()
+            units: updater.currency.parse(cells[5])?
+            net: updater.currency.parse(cells[9])?
+        })
+    }
+}
+
+priv fn first_row_key(rows: [Vec<str>]) -> str {
+    if rows.is_empty() { "" } else { std.text.join(rows[0], "|") }
+}
+
+/// Waits for the table's first row to differ from `previous`, which is how a new page of
+/// results shows up.
+priv fn wait_for_other_rows(mut page: updater.browser.Page, previous: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    loop {
+        let rows = page.cell_texts("mat-row", "mat-cell")?
+        if !rows.is_empty() && first_row_key(rows) != previous { return }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms waiting for the next page of MICA transactions" }
+        }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+priv fn normalize(value: str) -> str {
+    updater.text.fold(updater.text.trim(value))
+}
+
+priv fn fixed4(units: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, units, 4)
+    out
+}

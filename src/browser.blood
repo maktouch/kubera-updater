@@ -1,0 +1,728 @@
+/// Drives one Chrome tab over the Chrome DevTools Protocol: launch, navigate, find elements,
+/// type, click and read text. Chrome is the only thing this needs beyond Blood's own packages.
+namespace updater.browser
+
+/// How often a wait looks at the page again.
+priv const POLL_MS: i64 = 100
+/// The page size every run uses, so a responsive site lays out the same way each time.
+priv const VIEWPORT_WIDTH: u64 = 1280
+priv const VIEWPORT_HEIGHT: u64 = 720
+/// The largest DevTools message accepted. A long page read as text fits with room to spare.
+priv const MAX_MESSAGE_BYTES: u64 = 64 * 1024 * 1024
+
+/// Chrome installs outside `PATH`, tried before the names in `PATH_NAMES`.
+priv const APP_PATHS: [str; 4] = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+]
+priv const PATH_NAMES: [str; 7] = [
+    "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome",
+    "microsoft-edge", "brave-browser",
+]
+
+pub struct LaunchOptions {
+    pub headless: bool = true
+    /// Runs Chrome without its sandbox, for hosts where the sandbox cannot start.
+    pub no_sandbox: bool = false
+    /// The Chrome executable, as a path or a name on `PATH`; `.None` searches the usual places.
+    pub executable: Option<str> = .None
+    /// How long Chrome may take to start and accept the DevTools connection.
+    pub timeout_ms: u64 = 30000
+}
+
+/// Which elements an action is about. The first match in document order is the one used.
+@derive(std.Json)
+pub struct Locator {
+    priv kind: str
+    priv css: str
+    priv text: str
+}
+
+/// The elements a CSS selector matches.
+pub fn Locator.css(selector: str) -> Locator {
+    Locator { kind: "css", css: selector.clone(), text: "" }
+}
+
+/// The elements `selector` matches whose text contains `text`, ignoring case and extra
+/// whitespace.
+pub fn Locator.css_with_text(selector: str, text: str) -> Locator {
+    Locator { kind: "css_text", css: selector.clone(), text: text.clone() }
+}
+
+/// The innermost elements with a run of their own text equal to `text`, once whitespace is
+/// collapsed. Letter case counts.
+pub fn Locator.text(text: str) -> Locator {
+    Locator { kind: "text", css: "", text: text.clone() }
+}
+
+/// The innermost elements whose text contains `text`, ignoring case and extra whitespace.
+pub fn Locator.text_containing(text: str) -> Locator {
+    Locator { kind: "text_contains", css: "", text: text.clone() }
+}
+
+/// The innermost elements whose text matches the JavaScript regular expression `pattern`.
+/// The text is tested as written in the page, with its spaces and line breaks not collapsed,
+/// so write `\s+` where the page may have more than one.
+pub fn Locator.text_matching(pattern: str) -> Locator {
+    Locator { kind: "text_regex", css: "", text: pattern.clone() }
+}
+
+priv fn Locator.describe(target: Locator) -> str {
+    match target.kind {
+        "css" => "\"${target.css}\""
+        "css_text" => "\"${target.css}\" with text \"${target.text}\""
+        "text" => "text \"${target.text}\""
+        "text_contains" => "text containing \"${target.text}\""
+        _ => "text matching /${target.text}/"
+    }
+}
+
+/// A Chrome process with one open tab. Close it with `Page.close` on every path:
+/// `defer updater.browser.Page.close(move page)`.
+pub struct Page {
+    priv child: std.sys.IoChild
+    priv conn: http.WsConn
+    /// The DevTools session attached to the tab.
+    priv session: str
+    priv next_id: u64
+    /// Chrome's profile directory, made for this run and removed by `close`.
+    priv profile: str
+}
+
+priv enum Reply {
+    Result(std.json.Value)
+    /// The browser answered with an error, as it does for a page that is mid-navigation.
+    Rejected(str)
+}
+
+@derive(Copy, std.Json)
+priv struct ElementState { count: u64, visible: bool }
+
+@derive(std.Json)
+priv struct ClickTarget { status: str, x: f64, y: f64 }
+
+@derive(std.Json)
+priv struct UrlState { href: str, matches: bool, loaded: bool }
+
+/// Starts Chrome with an empty profile and attaches to its tab.
+pub fn launch(options: LaunchOptions) -> Page
+    needs {
+        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.sys.TlsRoots, http.HostLookup
+    }
+    fails { updater.Failure } {
+    let executable = find_executable(options.executable)?
+    let profile = "${std.sys.temp_dir()}/kubera-updater-chrome-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    try { std.sys.Fs.create_dir_mode(profile, 448u32)? } catch {
+        err => fail updater.Failure { message: "Could not create the browser profile directory: $err" }
+    }
+    errdefer remove_profile(profile)
+
+    let command = std.sys.command(executable)
+    command.args = chrome_args(options, profile)
+    let spawn_options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true
+    }
+    let child = try { std.sys.spawn_io(command, spawn_options)? } catch {
+        err => fail updater.Failure { message: "Could not start the browser at \"$executable\": $err" }
+    }
+    errdefer std.sys.IoChild.abort(move child)
+
+    let endpoint = wait_for_endpoint(mut child, profile, options.timeout_ms)?
+    let dial = http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: options.timeout_ms
+        client: http.WsClientConfig { max_frame_bytes: MAX_MESSAGE_BYTES, max_message_bytes: MAX_MESSAGE_BYTES }
+    }
+    let conn = try { http.WsConn.connect(endpoint, [], .None, dial)? } catch {
+        err => fail updater.Failure { message: "Could not connect to the browser's DevTools port: $err" }
+    }
+    errdefer http.WsConn.abort(move conn)
+
+    let next_id: u64 = 1
+    let targets = expect(rpc(mut conn, mut next_id, "", "Target.getTargets", "{}", options.timeout_ms)?, "Target.getTargets")?
+    let target_id = page_target(targets) ?? fail updater.Failure { message: "The browser opened without a tab." }
+    let attached = expect(
+        rpc(mut conn, mut next_id, "", "Target.attachToTarget", "{\"targetId\":${std.json.encode(target_id)},\"flatten\":true}", options.timeout_ms)?,
+        "Target.attachToTarget",
+    )?
+    let session = field_text(attached, "sessionId") ?? fail updater.Failure { message: "The browser did not attach to its tab." }
+    let viewport = "{\"width\":$VIEWPORT_WIDTH,\"height\":$VIEWPORT_HEIGHT,\"deviceScaleFactor\":1,\"mobile\":false}"
+    let _ = expect(rpc(mut conn, mut next_id, session, "Emulation.setDeviceMetricsOverride", viewport, options.timeout_ms)?, "Emulation.setDeviceMetricsOverride")?
+
+    Page { child, conn, session, next_id, profile }
+}
+
+/// Closes Chrome and removes its profile directory. Never fails: a browser that will not
+/// answer is killed.
+pub fn Page.close(move page: Page)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let asked = try { let _ = call(mut page, "Browser.close", "{}", 2000)?; true } catch {
+        updater.Failure { .. } => false
+    }
+    let Page { child, conn, session: _, next_id: _, profile } = move page
+    http.WsConn.abort(move conn)
+    if asked {
+        // Chrome is shutting down by itself; give it a moment to finish writing its profile.
+        let _ = try { child.wait_within(3_000_000_000)? } catch { std.sys.IoError { .. } => .None }
+    }
+    std.sys.IoChild.abort(move child)
+    remove_profile(profile)
+}
+
+/// Opens `url` and returns once the document has been parsed.
+pub fn Page.goto(mut page: Page, url: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    let params = "{\"url\":${std.json.encode(url)}}"
+    match call(mut page, "Page.navigate", params, timeout_ms)? {
+        .Rejected(why) => fail updater.Failure { message: "Could not open $url: $why" }
+        .Result(result) => {
+            let error = field_text(result, "errorText") ?? ""
+            if !error.is_empty() { fail updater.Failure { message: "Could not open $url: $error" } }
+        }
+    }
+    loop {
+        if evaluate(mut page, "api.ready()")? is .Some(state) {
+            if decode<str>(state)? != "loading" { return }
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms opening $url" }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// The address the tab is showing.
+pub fn Page.url(mut page: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    decode<str>(evaluate_now(mut page, "api.href()")?)?
+}
+
+/// Waits until the tab's address matches the JavaScript regular expression `pattern` and that
+/// page has finished loading. On a timeout the failure names the address it stopped at.
+pub fn Page.wait_for_url(mut page: Page, pattern: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    let last = ""
+    loop {
+        if evaluate(mut page, "api.urlState(${std.json.encode(pattern)})")? is .Some(text) {
+            let state = decode<UrlState>(text)?
+            if state.matches && state.loaded { return }
+            last = state.href
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure {
+                message: "Timed out after ${timeout_ms}ms waiting for the address to match /$pattern/; it is \"$last\""
+            }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Whether the first element `target` matches is showing right now.
+pub fn Page.is_visible(mut page: Page, target: Locator) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let .Some(text) = evaluate(mut page, "api.state(${std.json.encode(target)})")? else { return false }
+    decode<ElementState>(text)?.visible
+}
+
+/// Waits for the first element `target` matches to show. `false` when `timeout_ms` passes first.
+pub fn Page.becomes_visible(mut page: Page, target: Locator, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    loop {
+        if page.is_visible(target)? { return true }
+        if timer.elapsed_ms() >= timeout_ms { return false }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Waits for the first element `target` matches to show, failing when `timeout_ms` passes first.
+pub fn Page.wait_visible(mut page: Page, target: Locator, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    if !page.becomes_visible(target, timeout_ms)? {
+        fail updater.Failure { message: "Timed out after ${timeout_ms}ms waiting for ${target.describe()} to be visible" }
+    }
+}
+
+/// Replaces the content of the field `target` matches with `value`, typed as real input so
+/// the page's own change handlers run.
+pub fn Page.fill(mut page: Page, target: Locator, value: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    let status = "missing"
+    loop {
+        if evaluate(mut page, "api.focus(${std.json.encode(target)})")? is .Some(text) {
+            status = decode<str>(text)?
+            if status == "ready" { break }
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms filling ${target.describe()}: the field is $status" }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+    if value.is_empty() {
+        let _ = evaluate_now(mut page, "api.deleteSelection()")?
+        return
+    }
+    let _ = expect(call(mut page, "Input.insertText", "{\"text\":${std.json.encode(value)}}", timeout_ms)?, "Input.insertText")?
+}
+
+/// Clicks the middle of the first element `target` matches, with real mouse events, once it
+/// is showing, enabled, holding still and not covered by something else.
+pub fn Page.click(mut page: Page, target: Locator, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    let status = "missing"
+    let last_x = -1.0
+    let last_y = -1.0
+    loop {
+        if evaluate(mut page, "api.clickTarget(${std.json.encode(target)})")? is .Some(text) {
+            let found = decode<ClickTarget>(text)?
+            status = found.status.clone()
+            if status == "ready" {
+                if found.x == last_x && found.y == last_y { break }
+                last_x = found.x
+                last_y = found.y
+                status = "moving"
+            }
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms clicking ${target.describe()}: the element is $status" }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+    let at = "\"x\":${coordinate(last_x)},\"y\":${coordinate(last_y)}"
+    let _ = expect(call(mut page, "Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",$at}", timeout_ms)?, "Input.dispatchMouseEvent")?
+    let _ = expect(
+        call(mut page, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",$at,\"button\":\"left\",\"buttons\":1,\"clickCount\":1}", timeout_ms)?,
+        "Input.dispatchMouseEvent",
+    )?
+    let _ = expect(
+        call(mut page, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",$at,\"button\":\"left\",\"buttons\":0,\"clickCount\":1}", timeout_ms)?,
+        "Input.dispatchMouseEvent",
+    )?
+}
+
+/// How many elements `target` matches.
+pub fn Page.count(mut page: Page, target: Locator) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    decode<ElementState>(evaluate_now(mut page, "api.state(${std.json.encode(target)})")?)?.count
+}
+
+/// The text of the first element `target` matches, hidden text included, exactly as the
+/// document holds it. `.None` when nothing matches.
+pub fn Page.text_content(mut page: Page, target: Locator) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    decode<Vec<str>>(evaluate_now(mut page, "api.textContent(${std.json.encode(target)})")?)?.get_cloned(0)
+}
+
+/// `text_content` of every element `target` matches, in document order.
+pub fn Page.all_text_contents(mut page: Page, target: Locator) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    decode<Vec<str>>(evaluate_now(mut page, "api.allTextContents(${std.json.encode(target)})")?)?
+}
+
+/// The text of the first element `target` matches as the page displays it: hidden parts left
+/// out, line breaks where the layout has them. Waits up to `timeout_ms` for a match.
+pub fn Page.inner_text(mut page: Page, target: Locator, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    loop {
+        if evaluate(mut page, "api.innerText(${std.json.encode(target)})")? is .Some(text) {
+            if decode<Vec<str>>(text)?.get_cloned(0) is .Some(found) { return found }
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms waiting for ${target.describe()}" }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// The displayed text of each `cells` element inside each `rows` element, whitespace
+/// collapsed: one inner list per row.
+pub fn Page.cell_texts(mut page: Page, rows: str, cells: str) -> Vec<Vec<str>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    decode<Vec<Vec<str>>>(evaluate_now(mut page, "api.cellTexts(${std.json.encode(rows)}, ${std.json.encode(cells)})")?)?
+}
+
+/// Whether the first element `target` matches is disabled. Waits up to `timeout_ms` for a match.
+pub fn Page.is_disabled(mut page: Page, target: Locator, timeout_ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    loop {
+        if evaluate(mut page, "api.isDisabled(${std.json.encode(target)})")? is .Some(text) {
+            if decode<Vec<bool>>(text)?.get_cloned(0) is .Some(found) { return found }
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms waiting for ${target.describe()}" }
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// The first of `candidates` to show, giving each an equal share of `timeout_ms` (at least a
+/// second) in turn. `.None` when none shows.
+pub fn Page.first_visible(mut page: Page, candidates: [Locator], timeout_ms: u64) -> Option<Locator>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let each_ms = std.num.max(1000, timeout_ms / std.num.max(candidates.len(), 1))
+    for candidate in candidates {
+        if page.becomes_visible(candidate, each_ms)? { return .Some(candidate.clone()) }
+    }
+    .None
+}
+
+/// Fills the first of `candidates` to show with `value`.
+pub fn Page.fill_first_visible(mut page: Page, candidates: [Locator], value: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let .Some(field) = page.first_visible(candidates, timeout_ms)? else {
+        fail updater.Failure { message: "Could not find any visible input for selectors: ${describe_all(candidates)}" }
+    }
+    page.fill(field, value, timeout_ms)?
+}
+
+/// Clicks the first of `candidates` to show.
+pub fn Page.click_first_visible(mut page: Page, candidates: [Locator], timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let .Some(button) = page.first_visible(candidates, timeout_ms)? else {
+        fail updater.Failure { message: "Could not find any visible button for selectors: ${describe_all(candidates)}" }
+    }
+    page.click(button, timeout_ms)?
+}
+
+priv fn describe_all(candidates: [Locator]) -> str {
+    std.text.join([candidate.describe() for candidate in candidates], ", ")
+}
+
+priv fn coordinate(x: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, 2)
+    out
+}
+
+priv fn decode<T: std.Json>(text: str) -> T fails { updater.Failure } {
+    try { std.json.decode<T>(text)? } catch {
+        std.json.Bad { .. } => fail updater.Failure { message: "The browser returned an unexpected value: $text" }
+    }
+}
+
+priv fn field_text(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = value.get_view(key) else { return .None }
+    field.as_str()
+}
+
+priv fn expect(move reply: Reply, method: str) -> std.json.Value fails { updater.Failure } {
+    match move reply {
+        .Result(value) => value
+        .Rejected(why) => fail updater.Failure { message: "The browser refused $method: $why" }
+    }
+}
+
+/// The first tab among the targets `Target.getTargets` lists.
+priv fn page_target(targets: std.json.Value) -> Option<str> {
+    let .Some(infos) = targets.get_view("targetInfos") else { return .None }
+    for i in 0..infos.len() {
+        let .Some(info) = infos.at_view(i) else { continue }
+        if (field_text(info, "type") ?? "") == "page" { return field_text(info, "targetId") }
+    }
+    .None
+}
+
+/// Runs `expression` against the page helpers and returns its result as JSON text. `.None`
+/// when the page could not run it at this moment, as while it is navigating; a wait asks again.
+/// An exception thrown by the helpers themselves, such as a selector that does not parse, fails.
+priv fn evaluate(mut page: Page, expression: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let script = "(() => {"
+    script.push(HELPERS)
+    script.push("\nreturn JSON.stringify(")
+    script.push(expression)
+    script.push(");})()")
+    let params = "{\"expression\":${std.json.encode(script)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let result = match call(mut page, "Runtime.evaluate", params, 30000)? {
+        .Result(value) => value
+        .Rejected(_) => return .None
+    }
+    if result.get_view("exceptionDetails") is .Some(details) {
+        let thrown = match details.get_view("exception") {
+            .Some(exception) => field_text(exception, "description")
+            .None => Option<str>.None
+        }
+        let why = thrown ?? field_text(details, "text") ?? "unknown error"
+        fail updater.Failure { message: "The page script failed: $why" }
+    }
+    let .Some(inner) = result.get_view("result") else { return .None }
+    field_text(inner, "value")
+}
+
+/// `evaluate` for a read that has nothing to wait for: a page that cannot answer is a failure.
+priv fn evaluate_now(mut page: Page, expression: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    evaluate(mut page, expression)? ?? fail updater.Failure { message: "The page could not be read; it may be navigating." }
+}
+
+priv fn call(mut page: Page, method: str, params: str, timeout_ms: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    rpc(mut page.conn, mut page.next_id, page.session, method, params, timeout_ms)?
+}
+
+/// Sends one DevTools command and waits for its reply, skipping the events and other replies
+/// that arrive first. `session` is empty for a command to the browser itself.
+priv fn rpc(mut conn: http.WsConn, mut next_id: u64, session: str, method: str, params: str, timeout_ms: u64) -> Reply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { updater.Failure } {
+    let id = next_id
+    next_id = id + 1
+    let message = "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params"
+    if !session.is_empty() { message.push(",\"sessionId\":${std.json.encode(session)}") }
+    message.push("}")
+
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    try { conn.send_text(message, deadline)? } catch {
+        err => fail updater.Failure { message: "Lost the connection to the browser during $method: $err" }
+    }
+    loop {
+        let event = try { conn.next_event(deadline)? } catch {
+            err => fail updater.Failure { message: "No answer from the browser to $method: $err" }
+        }
+        let text = match move event {
+            .None => fail updater.Failure { message: "The browser closed the connection during $method." }
+            .Some(.Message(.Text(text))) => text
+            .Some(_) => continue
+        }
+        let reply = try { std.json.Value.parse(text)? } catch {
+            std.json.Bad { .. } => fail updater.Failure { message: "The browser sent a message that is not JSON." }
+        }
+        let answered = match reply.get_view("id") {
+            .Some(got) => got.as_u64() == .Some(id)
+            .None => false
+        }
+        if !answered { continue }
+        if reply.get_view("error") is .Some(error) {
+            return .Rejected(field_text(error, "message") ?? "unknown error")
+        }
+        return match reply.get_view("result") {
+            .Some(result) => .Result(result.to_owned())
+            .None => .Result(std.json.Value.Null)
+        }
+    }
+}
+
+priv fn find_executable(configured: Option<str>) -> str
+    needs { std.sys.Env, std.sys.Fs } fails { updater.Failure } {
+    if configured is .Some(wanted) {
+        if wanted.contains("/") {
+            if std.sys.Fs.exists(wanted) ?? false { return wanted.clone() }
+        } else if std.sys.which(wanted, .BinaryOnly) is .Some(found) {
+            return found
+        }
+        fail updater.Failure { message: "BROWSER_PATH is \"$wanted\", which is not an executable." }
+    }
+    for path in APP_PATHS {
+        if std.sys.Fs.exists(path) ?? false { return path.clone() }
+    }
+    for name in PATH_NAMES {
+        if std.sys.which(name, .BinaryOnly) is .Some(found) { return found }
+    }
+    fail updater.Failure {
+        message: "No Chrome, Chromium, Edge or Brave was found. Install one, or set BROWSER_PATH to its executable."
+    }
+}
+
+priv fn chrome_args(options: LaunchOptions, profile: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "--remote-debugging-address=127.0.0.1",
+        "--remote-debugging-port=0",
+        "--user-data-dir=$profile",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-default-apps",
+        "--disable-dev-shm-usage",
+        "--disable-extensions",
+        "--disable-popup-blocking",
+        "--disable-sync",
+        "--disable-features=Translate,MediaRouter",
+        "--metrics-recording-only",
+        "--password-store=basic",
+        "--use-mock-keychain",
+        "--mute-audio",
+        "--window-size=$VIEWPORT_WIDTH,$VIEWPORT_HEIGHT",
+    ]
+    if options.headless {
+        args.push("--headless=new")
+        args.push("--hide-scrollbars")
+    }
+    if options.no_sandbox { args.push("--no-sandbox") }
+    args.push("about:blank")
+    args
+}
+
+/// Waits for Chrome to write `DevToolsActivePort` into its profile and returns the WebSocket
+/// address it names. Chrome picks the port itself, so no fixed port has to be free.
+priv fn wait_for_endpoint(mut child: std.sys.IoChild, profile: str, timeout_ms: u64) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { updater.Failure } {
+    let timer = std.time.Timer.start()
+    loop {
+        let exited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+        if exited is .Some(_) {
+            fail updater.Failure { message: "The browser exited before it opened its DevTools port." }
+        }
+        let lines = (std.sys.Fs.read_text("$profile/DevToolsActivePort") ?? "").lines()
+        if lines.len() >= 2 && lines[1].starts_with("/devtools/") {
+            let port = std.num.parse_u64(lines[0].trim()) ?? 0
+            if port > 0 && port <= 65535 { return "ws://127.0.0.1:$port${lines[1].trim()}" }
+        }
+        if timer.elapsed_ms() >= timeout_ms {
+            fail updater.Failure { message: "Timed out after ${timeout_ms}ms waiting for the browser to open its DevTools port." }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
+
+/// Removes the profile directory, retrying while Chrome's last processes let go of it.
+priv fn remove_profile(profile: str) needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..20 {
+        let removed = try { std.sys.Fs.remove_tree(profile)?; true } catch { std.sys.IoError { .. } => false }
+        if removed { return }
+        std.time.sleep(std.time.millis(100))
+    }
+}
+
+/// JavaScript evaluated in the page ahead of every call: `api` holds what the functions above
+/// ask for, each returning a value that survives `JSON.stringify`.
+///
+/// Text locators follow the rules page-automation tools use. An element's text is its text
+/// nodes and those of its descendants, except inside `script`, `style`, `noscript` and the
+/// document head. A text locator keeps only the innermost matches: an element is left out when
+/// one of its child elements matches too. An element is visible when it has a non-empty box and
+/// is not hidden by `display`, `visibility` or `content-visibility`.
+priv const HELPERS: str = r#"
+const norm = (s) => s.replace(/[\u200b\u00ad]/g, '').trim().replace(/\s+/g, ' ');
+const skipped = (el) => el.nodeName === 'SCRIPT' || el.nodeName === 'NOSCRIPT' || el.nodeName === 'STYLE'
+  || (document.head && document.head.contains(el));
+const cache = new Map();
+const textOf = (el) => {
+  let known = cache.get(el);
+  if (known) return known;
+  known = { full: '', immediate: [] };
+  if (!skipped(el)) {
+    if (el instanceof HTMLInputElement && (el.type === 'submit' || el.type === 'button')) {
+      known = { full: el.value, immediate: [el.value] };
+    } else {
+      let current = '';
+      for (let child = el.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          known.full += child.nodeValue || '';
+          current += child.nodeValue || '';
+        } else if (child.nodeType !== 8) {
+          if (current) known.immediate.push(current);
+          current = '';
+          if (child.nodeType === 1) known.full += textOf(child).full;
+        }
+      }
+      if (current) known.immediate.push(current);
+    }
+  }
+  cache.set(el, known);
+  return known;
+};
+const matcher = (loc) => {
+  if (loc.kind === 'text') {
+    const want = norm(loc.text);
+    return (t) => (!want && !t.immediate.length) || t.immediate.some((s) => norm(s) === want);
+  }
+  if (loc.kind === 'text_regex') {
+    const re = new RegExp(loc.text);
+    return (t) => re.test(t.full);
+  }
+  const want = norm(loc.text).toLowerCase();
+  return (t) => norm(t.full).toLowerCase().includes(want);
+};
+const find = (loc) => {
+  if (loc.kind === 'css') return Array.from(document.querySelectorAll(loc.css));
+  const matches = matcher(loc);
+  if (loc.kind === 'css_text') {
+    return Array.from(document.querySelectorAll(loc.css)).filter((el) => !skipped(el) && matches(textOf(el)));
+  }
+  const out = [];
+  for (const el of document.querySelectorAll('*')) {
+    if (skipped(el) || !matches(textOf(el))) continue;
+    let inner = false;
+    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+      if (matches(textOf(child))) { inner = true; break; }
+    }
+    if (inner || (el.nodeName === 'BODY' && el.parentElement)) continue;
+    out.push(el);
+  }
+  return out;
+};
+const visible = (el) => {
+  if (!el || !el.isConnected) return false;
+  const style = getComputedStyle(el);
+  if (style.display === 'contents') {
+    for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+      if (visible(child)) return true;
+    }
+    return false;
+  }
+  if (el.checkVisibility && !el.checkVisibility()) return false;
+  if (style.visibility !== 'visible') return false;
+  const box = el.getBoundingClientRect();
+  return box.width > 0 && box.height > 0;
+};
+const disabled = (el) => el.matches(':disabled') || !!el.closest('[aria-disabled="true"]');
+const center = (el) => {
+  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  const box = el.getBoundingClientRect();
+  return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+};
+const api = {
+  href: () => location.href,
+  ready: () => document.readyState,
+  urlState: (pattern) => ({
+    href: location.href,
+    matches: new RegExp(pattern).test(location.href),
+    loaded: document.readyState === 'complete',
+  }),
+  state: (loc) => {
+    const all = find(loc);
+    return { count: all.length, visible: visible(all[0]) };
+  },
+  clickTarget: (loc) => {
+    const el = find(loc)[0];
+    if (!el) return { status: 'missing', x: 0, y: 0 };
+    if (!visible(el)) return { status: 'hidden', x: 0, y: 0 };
+    if (disabled(el)) return { status: 'disabled', x: 0, y: 0 };
+    const at = center(el);
+    // A click on text inside a button or link lands on that control, so anything within
+    // the control may be the element under the pointer.
+    const control = el.closest('button, [role=button], a, [role=link]') || el;
+    const hit = document.elementFromPoint(at.x, at.y);
+    if (!hit || !(control === hit || control.contains(hit))) return { status: 'covered by another element', ...at };
+    return { status: 'ready', ...at };
+  },
+  focus: (loc) => {
+    const el = find(loc)[0];
+    if (!el) return 'missing';
+    if (!visible(el)) return 'hidden';
+    if (disabled(el)) return 'disabled';
+    if (el.readOnly) return 'read-only';
+    center(el);
+    el.focus();
+    if (typeof el.select === 'function') el.select();
+    return document.activeElement === el ? 'ready' : 'not focusable';
+  },
+  deleteSelection: () => document.execCommand('delete'),
+  textContent: (loc) => find(loc).slice(0, 1).map((el) => el.textContent || ''),
+  allTextContents: (loc) => find(loc).map((el) => el.textContent || ''),
+  innerText: (loc) => find(loc).slice(0, 1).map((el) => el.innerText),
+  cellTexts: (rows, cells) => Array.from(document.querySelectorAll(rows)).map((row) =>
+    Array.from(row.querySelectorAll(cells)).map((cell) => cell.innerText.replace(/\s+/g, ' ').trim())),
+  isDisabled: (loc) => find(loc).slice(0, 1).map(disabled),
+};
+"#

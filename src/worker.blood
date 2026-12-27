@@ -1,0 +1,93 @@
+/// The daily job: read the balances from MICA and Gopeer, then write them to Kubera.
+namespace updater
+
+pub fn main() -> u8 {
+    provide { http.Client.Host } {
+        try { run()?; 0 } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("Worker failed: $message")
+                1
+            }
+        }
+    }
+}
+
+priv fn run()
+    needs {
+        std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client
+    }
+    fails { Failure } {
+    let settings = updater.config.load()?
+    say("[${std.time.format_rfc3339(std.sys.Clock.wall())}] Starting daily sync job")
+
+    let browser = updater.browser.LaunchOptions {
+        headless: settings.browser_headless
+        no_sandbox: settings.browser_no_sandbox
+        executable: settings.browser_path.clone()
+        timeout_ms: settings.browser_timeout_ms
+    }
+
+    let mica = updater.mica.fetch_balance(
+        Login {
+            url: settings.mica_login_url.clone()
+            username: settings.mica_username.clone()
+            password: settings.mica_password.clone()
+            timeout_ms: settings.browser_timeout_ms
+        },
+        browser,
+    )?
+    say("MICA login succeeded. Final URL: ${mica.final_url}")
+    say("CELI = ${updater.currency.fixed2(mica.celi)}")
+    say("REER = ${updater.currency.fixed2(mica.reer)}")
+    say("CELI cost basis = ${cost_text(mica.celi_cost)}")
+    say("REER cost basis = ${cost_text(mica.reer_cost)}")
+    for warning in mica.warnings {
+        std.sys.Stdio.eprintln("MICA warning: $warning")
+    }
+
+    let gopeer = updater.gopeer.fetch_balance(
+        Login {
+            url: settings.gopeer_login_url.clone()
+            username: settings.gopeer_username.clone()
+            password: settings.gopeer_password.clone()
+            timeout_ms: settings.browser_timeout_ms
+        },
+        browser,
+    )?
+    say("Gopeer login succeeded. Final URL: ${gopeer.final_url}")
+    say("GOPEER = ${updater.currency.fixed2(gopeer.total_account_value)}")
+    say("GOPEER cost basis = ${cost_text(gopeer.net_deposits)}")
+    for warning in gopeer.warnings {
+        std.sys.Stdio.eprintln("Gopeer warning: $warning")
+    }
+
+    updater.kubera.sync_balances(
+        updater.kubera.Credentials {
+            api_key: settings.kubera_api_key.clone()
+            secret: settings.kubera_secret.clone()
+            portfolio_id: settings.kubera_portfolio_id.clone()
+        },
+        [
+            updater.kubera.AssetUpdate { name: "MICA - TFSA", value: mica.celi, cost: mica.celi_cost },
+            updater.kubera.AssetUpdate { name: "MICA - RRSP", value: mica.reer, cost: mica.reer_cost },
+            updater.kubera.AssetUpdate { name: "Gopeer", value: gopeer.total_account_value, cost: gopeer.net_deposits },
+        ],
+    )?
+    say("Kubera assets updated: MICA - TFSA, MICA - RRSP, Gopeer")
+}
+
+priv fn cost_text(cost: Option<f64>) -> str {
+    match cost {
+        .Some(amount) => updater.currency.fixed2(amount)
+        .None => "unknown (not updated)"
+    }
+}
+
+/// Prints a progress line. A closed or full stdout must not stop the sync, so a line that
+/// cannot be written there goes to stderr instead.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(line)
+    }
+}

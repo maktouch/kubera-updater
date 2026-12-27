@@ -1,0 +1,22 @@
+namespace updater.pattern
+
+test "all returns each match in order" {
+    assert all(r#"\$\s*[0-9,]+\.[0-9]{2}"#, "a $1,234.56 b $ 7.00 c $8")? == ["$$1,234.56", "$$ 7.00"]
+    assert all("[0-9]+", "none here")?.is_empty()
+}
+
+test "first returns the whole match and then its groups" {
+    assert first("Page ([0-9]+) sur ([0-9]+)", "‹ Page 2 sur 14 ›")? == .Some(["Page 2 sur 14", "2", "14"])
+    assert first("(-?)x", "x")? == .Some(["x", ""])
+    assert first("Page ([0-9]+)", "page")? is .None
+}
+
+test "whitespace classes cover no-break spaces and a lazy gap stops at the first amount" {
+    let groups = first(r#"(?i)net income[\s\S]{0,80}?(-?)\$\s*([0-9,]+\.[0-9]{2})"#, "Net Income\u{00A0}\n -$$1,234.56 then $$9.99")?
+    assert groups == .Some(["Net Income\u{00A0}\n -$$1,234.56", "-", "1,234.56"])
+}
+
+test "a pattern the engine refuses fails by name" {
+    let message = try { let _ = all("(unclosed", "x")?; "" } catch { updater.Failure { message } => message }
+    assert message == "The pattern /(unclosed/ is not supported."
+}

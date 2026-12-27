@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Connexion</title></head>
+<body>
+<div id="widget"></div>
+<script>
+  setTimeout(() => {
+    document.getElementById('widget').innerHTML = `
+      <form id="form">
+        <div data-se="o-form-error-container" class="o-form-error-container"></div>
+        <input id="okta-signin-username" name="identifier" type="text">
+        <input id="okta-signin-password" name="credentials.passcode" type="password">
+        <input id="okta-signin-submit" type="submit" value="Connexion">
+      </form>`;
+    document.getElementById('form').addEventListener('submit', (event) => {
+      event.preventDefault();
+      const user = document.getElementById('okta-signin-username').value;
+      const pass = document.getElementById('okta-signin-password').value;
+      if (user === 'investor' && pass === 'correct horse') {
+        setTimeout(() => { location.href = '../client.portailmica.com/index.html'; }, 200);
+      } else {
+        document.querySelector('.o-form-error-container').innerHTML =
+          '<div class="okta-form-infobox-error"> Impossible de se connecter </div>';
+      }
+    });
+  }, 250);
+</script>
+</body>
+</html>
