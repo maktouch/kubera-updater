@@ -1,0 +1,27 @@
+/// Regular-expression searches for the scrapers. Patterns are written once, in the code, so a
+/// pattern the engine refuses is a bug here and fails naming the pattern.
+namespace updater.pattern
+
+/// The text of every match of `pattern` in `hay`, in order.
+pub fn all(pattern: str, hay: str) -> Vec<str> fails { updater.Failure } {
+    let matcher = compile(pattern)?
+    let found: Vec<str> = []
+    for captures in matcher.captures_all(hay) {
+        if captures.text(hay, 0) is .Some(text) { found.push(text) }
+    }
+    found
+}
+
+/// The first match of `pattern` in `hay`: the whole match at index 0, then each group. A group
+/// that took no part in the match is `""`. `.None` when nothing matches.
+pub fn first(pattern: str, hay: str) -> Option<Vec<str>> fails { updater.Failure } {
+    let matcher = compile(pattern)?
+    let .Some(captures) = matcher.captures(hay) else { return .None }
+    .Some([captures.text(hay, i) ?? "" for i in 0..captures.len()])
+}
+
+priv fn compile(pattern: str) -> regex.Matcher fails { updater.Failure } {
+    try { regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })? } catch {
+        regex.Refused { .. } => fail updater.Failure { message: "The pattern /$pattern/ is not supported." }
+    }
+}

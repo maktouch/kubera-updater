@@ -1,0 +1,113 @@
+namespace updater.kubera
+
+// The expected signatures below come from the TypeScript worker's own signing code,
+// `crypto.createHmac("sha256", secret).update(apiKey + timestamp + method + path + body)`,
+// run on these inputs with the clock at zero.
+
+priv const PORTFOLIO: str = r#"{"data":{"id":"p1","name":"Main","asset":[{"id":"a1","name":"MICA - TFSA","value":{"amount":1}},{"id":"a2","name":"Gopeer loans"},{"id":"a3","name":" mica – rrsp"}],"debt":[]},"errorCode":0}"#
+
+priv fn credentials(portfolio_id: Option<str>) -> Credentials {
+    Credentials { api_key: "key-1", secret: "s3cret", portfolio_id: portfolio_id.clone() }
+}
+
+priv fn body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        http.ClientBody.Json { data } => data.clone()
+        http.ClientBody.Text { data } => data.clone()
+        _ => ""
+    }
+}
+
+priv fn failure(credentials: Credentials, updates: [AssetUpdate]) -> str needs { http.Client, std.sys.Clock } {
+    try { sync_balances(credentials, updates)?; "" } catch { updater.Failure { message } => message }
+}
+
+test "a sync reads the first portfolio, then posts each asset signed" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v3/data/portfolio", 200, r#"{"data":[{"id":"p1","name":"Main","currency":"CAD"},{"id":"p2","name":"Other","currency":"USD"}],"errorCode":0}"#)
+        http.ClientStubCtrl.on_get("/api/v3/data/portfolio/p1", 200, PORTFOLIO)
+        http.ClientStubCtrl.on_post("/api/v3/data/item/a1", 200, r#"{"errorCode":0}"#)
+        http.ClientStubCtrl.on_post("/api/v3/data/item/a2", 200, r#"{"errorCode":0}"#)
+
+        sync_balances(credentials(.None), [
+            AssetUpdate { name: "MICA - TFSA", value: 1234.5, cost: .Some(1000.0) },
+            AssetUpdate { name: "Gopeer", value: 50.0, cost: .None },
+        ])?
+
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 4
+
+        assert sent[0].method is .Get
+        assert sent[0].url == "https://api.kubera.com/api/v3/data/portfolio"
+        assert sent[0].headers.get("x-api-token") == .Some("key-1")
+        assert sent[0].headers.get("x-timestamp") == .Some("0")
+        assert sent[0].headers.get("x-signature") == .Some("eefafdb915ec5b348b4cf479edb72423fd4440b720b7fc8d0a7296cc7f645ddb")
+        assert sent[0].headers.get("Content-Type") == .Some("application/json")
+        assert body_text(sent[0]) == ""
+
+        assert sent[1].url == "https://api.kubera.com/api/v3/data/portfolio/p1"
+        assert sent[1].headers.get("x-signature") == .Some("a98247ae84a0f4034c793169573e3305f06ab59955cbc4c740df84ea893fbb3d")
+
+        assert sent[2].method is .Post
+        assert sent[2].url == "https://api.kubera.com/api/v3/data/item/a1"
+        assert body_text(sent[2]) == r#"{"value":1234.5,"cost":1000}"#
+        assert sent[2].headers.get("x-signature") == .Some("c5c0e73744894495729ec088437b96be18b229ceca467c87cbd4b8ee8d62720c")
+
+        assert sent[3].url == "https://api.kubera.com/api/v3/data/item/a2"
+        assert body_text(sent[3]) == r#"{"value":50}"#
+        assert sent[3].headers.get("x-signature") == .Some("3702462a3c0550e9ac5be205291957b2692f9356e55459df63ed2bff3cacbc1d")
+    }
+}
+
+test "a configured portfolio id skips the portfolio list" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v3/data/portfolio/p1", 200, PORTFOLIO)
+        http.ClientStubCtrl.on_post("/api/v3/data/item/a3", 200, "{}")
+        sync_balances(credentials(.Some("p1")), [AssetUpdate { name: "MICA – RRSP", value: 1.0, cost: .None }])?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[1].url == "https://api.kubera.com/api/v3/data/item/a3"
+    }
+}
+
+test "an asset missing from the portfolio fails after the earlier updates" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v3/data/portfolio/p1", 200, PORTFOLIO)
+        http.ClientStubCtrl.on_post("/api/v3/data/item/a1", 200, "{}")
+        let message = failure(credentials(.Some("p1")), [
+            AssetUpdate { name: "MICA - TFSA", value: 1.0, cost: .None },
+            AssetUpdate { name: "Wealthsimple", value: 2.0, cost: .None },
+        ])
+        assert message == "Could not find Kubera asset \"Wealthsimple\" in portfolio \"Main\". Available assets: MICA - TFSA, Gopeer loans,  mica – rrsp"
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "an error status fails with the status and its reason" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v3/data/portfolio", 401, r#"{"errorCode":1002,"errorMessage":"Invalid API-Key"}"#)
+        assert failure(credentials(.None), []) == "Kubera API request failed: 401 Unauthorized"
+    }
+}
+
+test "an account without portfolios is refused" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Fixed } {
+        http.ClientStubCtrl.on_get("/api/v3/data/portfolio", 200, r#"{"data":[],"errorCode":0}"#)
+        assert failure(credentials(.None), []) == "No Kubera portfolio found for this API key."
+    }
+}
+
+test "an exact name wins over a name that only contains it" {
+    let assets = [Asset { id: "1", name: "Gopeer old" }, Asset { id: "2", name: "gopeer" }]
+    assert find_asset(assets, "Gopeer") is .Some(Asset { id: "2", .. })
+    assert find_asset(assets, "Gopeer o") is .Some(Asset { id: "1", .. })
+    assert find_asset(assets, "MICA") is .None
+}
+
+test "numbers are written in their shortest form and non-finite ones as null" {
+    assert json_number(1234.0) == "1234"
+    assert json_number(1234.56) == "1234.56"
+    assert json_number(-0.5) == "-0.5"
+    assert json_number(std.f64.NAN) == "null"
+    assert update_body(AssetUpdate { name: "x", value: 10.25, cost: .Some(9.0) }) == r#"{"value":10.25,"cost":9}"#
+}

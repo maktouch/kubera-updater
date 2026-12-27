@@ -1,0 +1,147 @@
+namespace updater.kubera
+
+priv const API_BASE_URL: str = "https://api.kubera.com"
+
+pub struct Credentials {
+    pub api_key: str
+    pub secret: str
+    /// `.None` picks the first portfolio Kubera lists.
+    pub portfolio_id: Option<str>
+}
+
+/// A new value for the asset called `name`.
+pub struct AssetUpdate {
+    pub name: str
+    pub value: f64
+    /// Cost basis. `.None` leaves the cost Kubera already has.
+    pub cost: Option<f64>
+}
+
+@derive(std.Json)
+priv struct PortfolioRef { id: str }
+
+@derive(std.Json)
+priv struct PortfolioList { data: Vec<PortfolioRef> }
+
+@derive(std.Json)
+priv struct Asset { id: str, name: str }
+
+@derive(std.Json)
+priv struct Portfolio { name: str, asset: Vec<Asset> }
+
+@derive(std.Json)
+priv struct PortfolioData { data: Portfolio }
+
+/// Sets the value, and the cost when known, of each named asset through Kubera's Data API v3.
+///
+/// Updates go out in order, one request each. An asset that is not in the portfolio fails
+/// the sync at that point, after the earlier updates were already sent.
+pub fn sync_balances(credentials: Credentials, updates: [AssetUpdate])
+    needs { http.Client, std.sys.Clock } fails { updater.Failure } {
+    let portfolio_id = match credentials.portfolio_id {
+        .Some(id) => id.clone()
+        .None => default_portfolio_id(credentials)?
+    }
+    let path = "/api/v3/data/portfolio/$portfolio_id"
+    let portfolio = decode<PortfolioData>(request(credentials, .Get, path, "")?, path)?.data
+
+    for update in updates {
+        let .Some(asset) = find_asset(portfolio.asset, update.name) else {
+            let shown = std.num.min(portfolio.asset.len(), 100)
+            let available = std.text.join([a.name.clone() for a in portfolio.asset[0..shown]], ", ")
+            fail updater.Failure {
+                message: "Could not find Kubera asset \"${update.name}\" in portfolio \"${portfolio.name}\". Available assets: $available"
+            }
+        }
+        let _ = request(credentials, .Post, "/api/v3/data/item/${asset.id}", update_body(update))?
+    }
+}
+
+priv fn default_portfolio_id(credentials: Credentials) -> str
+    needs { http.Client, std.sys.Clock } fails { updater.Failure } {
+    let path = "/api/v3/data/portfolio"
+    let list = decode<PortfolioList>(request(credentials, .Get, path, "")?, path)?
+    if list.data.is_empty() {
+        fail updater.Failure { message: "No Kubera portfolio found for this API key." }
+    }
+    list.data[0].id.clone()
+}
+
+/// Sends one signed request and returns the response text. `body` is JSON, or empty for none.
+priv fn request(credentials: Credentials, method: http.Method, path: str, body: str) -> str
+    needs { http.Client, std.sys.Clock } fails { updater.Failure } {
+    let verb = if method is .Post { "POST" } else { "GET" }
+    let timestamp = "${std.sys.Clock.wall().ns / 1_000_000_000}"
+    let signature = sign(credentials.secret, "${credentials.api_key}$timestamp$verb$path$body")
+
+    let response = try {
+        let req = http.ClientRequest.new(method, "$API_BASE_URL$path")
+            .with_header("Content-Type", "application/json")?
+            .with_header("x-api-token", credentials.api_key)?
+            .with_header("x-timestamp", timestamp)?
+            .with_header("x-signature", signature)?
+        if !body.is_empty() { req = req.with_json_body(body) }
+        http.Client.execute(req)?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.EmptyBearerToken
+        | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } =>
+            fail updater.Failure { message: "Kubera API request failed: the API key is not a valid header value" }
+        err => fail updater.Failure { message: "Kubera API request failed: ${err.describe()}" }
+    }
+
+    if !response.is_ok() {
+        fail updater.Failure {
+            message: "Kubera API request failed: ${response.status} ${http.reason(response.status)}"
+        }
+    }
+    try { response.text()? } catch {
+        err => fail updater.Failure { message: "Kubera API request failed: ${err.describe()}" }
+    }
+}
+
+/// The `x-signature` value: HMAC-SHA256 of `payload` under the secret, in lowercase hex. Kubera
+/// expects the payload to be the API key, timestamp, HTTP verb, path and body joined with
+/// nothing between them.
+priv fn sign(secret: str, payload: str) -> str {
+    std.enc.hex_str(std.crypto.hmac_sha256(secret, payload))
+}
+
+priv fn update_body(update: AssetUpdate) -> str {
+    let body = "{\"value\":${json_number(update.value)}"
+    if update.cost is .Some(cost) {
+        body.push(",\"cost\":${json_number(cost)}")
+    }
+    body.push("}")
+    body
+}
+
+/// `x` as a JSON number in its shortest form (`1234`, `1234.5`), or `null` when not finite.
+priv fn json_number(x: f64) -> str {
+    if !x.is_finite() { return "null" }
+    let text = ""
+    std.text.push_f64_shortest(mut text, x)
+    if text.ends_with(".0") { text[0..(text.len() - 2)].clone() } else { text }
+}
+
+priv fn decode<T: std.Json>(text: str, path: str) -> T fails { updater.Failure } {
+    try { std.json.decode<T>(text)? } catch {
+        std.json.Bad { .. } => fail updater.Failure { message: "Kubera API returned an unexpected response for $path" }
+    }
+}
+
+/// The asset whose name equals `target`, ignoring case, accents and outer spaces; failing
+/// that, the first whose name contains it.
+priv fn find_asset(assets: [Asset], target: str) -> Option<Asset> {
+    let wanted = normalize(target)
+    for asset in assets {
+        if normalize(asset.name) == wanted { return .Some(asset.clone()) }
+    }
+    for asset in assets {
+        if normalize(asset.name).contains(wanted) { return .Some(asset.clone()) }
+    }
+    .None
+}
+
+priv fn normalize(name: str) -> str {
+    updater.text.fold(updater.text.trim(name))
+}

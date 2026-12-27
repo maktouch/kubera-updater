@@ -1,0 +1,50 @@
+namespace updater.currency
+
+test "plain and dollar amounts" {
+    assert parse("$1,234.56")? == 1234.56
+    assert parse("$ 0.99")? == 0.99
+    assert parse("1234")? == 1234.0
+    assert parse("-12.50")? == -12.5
+}
+
+test "French amounts use a comma for cents and spaces for thousands" {
+    assert parse("1 234,56 $")? == 1234.56
+    assert parse("12\u{202F}345,67\u{00A0}$")? == 12345.67
+    assert parse("-45,5 $")? == -45.5
+}
+
+test "when both separators appear the last one is the decimal point" {
+    assert parse("1.234,56")? == 1234.56
+    assert parse("1,234.56")? == 1234.56
+    assert parse("1,234,567.89")? == 1234567.89
+}
+
+test "a lone comma groups thousands unless one or two digits follow" {
+    assert parse("1,234")? == 1234.0
+    assert parse("1,234,567")? == 1234567.0
+    assert parse("12,3456")? == 123456.0
+    assert parse("7,5")? == 7.5
+}
+
+test "text without any digit or separator is refused" {
+    let refused = try { let _ = parse("n/a")?; false } catch { updater.Failure { .. } => true }
+    assert refused
+}
+
+test "a bare sign reads as NaN" {
+    assert parse("-")?.is_nan()
+    assert parse("1.2.3")?.is_nan()
+}
+
+test "round_cents rounds halves up" {
+    assert round_cents(10.004) == 10.0
+    assert round_cents(1234.5649) == 1234.56
+    assert round_cents(0.125) == 0.13
+    assert round_cents(-0.125) == -0.12
+}
+
+test "fixed2 always shows two decimals" {
+    assert fixed2(1234.5) == "1234.50"
+    assert fixed2(0.0) == "0.00"
+    assert fixed2(99.999) == "100.00"
+}

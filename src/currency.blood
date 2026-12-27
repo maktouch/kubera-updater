@@ -1,0 +1,67 @@
+namespace updater.currency
+
+/// Reads an amount as a page shows it: `$1,234.56`, `1 234,56 $`, `1.234,56`, `-12,50`.
+///
+/// When both separators appear, the last one is the decimal point. A lone comma is the decimal
+/// point only when one or two digits follow it; otherwise commas group thousands. Fails when
+/// `raw` has no digit, sign or separator at all. A text such as `-` that has them but is not a
+/// number reads as NaN.
+pub fn parse(raw: str) -> f64 fails { updater.Failure } {
+    let cleaned = ""
+    for c in raw.chars() {
+        if (c >= '0' && c <= '9') || c == '.' || c == ',' || c == '-' {
+            std.text.push_scalar(mut cleaned, c)
+        }
+    }
+    if cleaned.is_empty() {
+        fail updater.Failure { message: "Unable to parse currency value from \"$raw\"" }
+    }
+
+    let comma = last_index(cleaned, ',')
+    let dot = last_index(cleaned, '.')
+    if comma is .Some(c) && dot is .Some(d) {
+        let decimal = if c > d { "," } else { "." }
+        let thousands = if c > d { "." } else { "," }
+        return number(replace_first(cleaned.replace(thousands, ""), decimal, "."))
+    }
+    if comma is .Some(_) {
+        let parts = cleaned.split(",")
+        if parts.len() == 2 && parts[1].len() <= 2 {
+            return number(replace_first(cleaned, ",", "."))
+        }
+        return number(cleaned.replace(",", ""))
+    }
+    number(cleaned)
+}
+
+/// Rounds to cents, halves going up.
+pub fn round_cents(amount: f64) -> f64 {
+    (amount * 100.0 + 0.5).floor() / 100.0
+}
+
+/// `amount` with two decimals, as `1234.50`.
+pub fn fixed2(amount: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, amount, 2)
+    out
+}
+
+priv fn number(text: str) -> f64 {
+    std.num.parse_f64(text) ?? std.f64.NAN
+}
+
+priv fn last_index(text: str, byte: u8) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..text.len() {
+        if text.byte(i) == byte { found = .Some(i) }
+    }
+    found
+}
+
+priv fn replace_first(text: str, needle: str, with: str) -> str {
+    let at = text.find(needle) ?? return text.clone()
+    let out = text[0..at].clone()
+    out.push(with)
+    out.push(text[(at + needle.len())..text.len()])
+    out
+}

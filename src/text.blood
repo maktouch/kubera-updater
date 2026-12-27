@@ -1,0 +1,91 @@
+namespace updater.text
+
+/// Whether `c` is a code point JavaScript's `\s` matches. The scraped pages use no-break and
+/// narrow no-break spaces inside amounts, so ASCII whitespace alone is not enough.
+pub fn is_space(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// Trims, and turns every run of whitespace into one space.
+pub fn collapse_spaces(value: str) -> str {
+    let out = ""
+    let pending = false
+    for c in value.chars() {
+        if is_space(c) {
+            pending = out.len() > 0
+        } else {
+            if pending {
+                out.push(" ")
+                pending = false
+            }
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Removes leading and trailing whitespace, keeping the whitespace in between as it is.
+pub fn trim(value: str) -> str {
+    let out = ""
+    let held = ""
+    for c in value.chars() {
+        if is_space(c) {
+            if out.len() > 0 { std.text.push_scalar(mut held, c) }
+        } else {
+            out.push(held)
+            held = ""
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// Upper-cases `value` and drops its accents, so `REÉR` and `reer` compare equal.
+///
+/// Covers combining marks and the accented letters of Latin-1 and Latin Extended-A. It is not
+/// a full Unicode decomposition: a letter outside those blocks keeps its accent.
+pub fn fold(value: str) -> str {
+    let out = ""
+    for c in std.text.upper(value).chars() {
+        if !(c >= 0x0300 && c <= 0x036F) {
+            std.text.push_scalar(mut out, base_letter(c))
+        }
+    }
+    out
+}
+
+/// The unaccented capital for an accented capital, or `c` itself.
+priv fn base_letter(c: u32) -> u32 {
+    if c < 0xC0 || c > 0x17F { return c }
+    if c <= 0xC5 { return 'A' }
+    if c == 0xC7 { return 'C' }
+    if c >= 0xC8 && c <= 0xCB { return 'E' }
+    if c >= 0xCC && c <= 0xCF { return 'I' }
+    if c == 0xD1 { return 'N' }
+    if c >= 0xD2 && c <= 0xD6 { return 'O' }
+    if c >= 0xD9 && c <= 0xDC { return 'U' }
+    if c == 0xDD { return 'Y' }
+    if c < 0x100 { return c }
+    if c <= 0x105 { return 'A' }
+    if c <= 0x10D { return 'C' }
+    if c <= 0x10F { return 'D' }
+    if c >= 0x112 && c <= 0x11B { return 'E' }
+    if c >= 0x11C && c <= 0x123 { return 'G' }
+    if c == 0x124 { return 'H' }
+    if c >= 0x128 && c <= 0x130 { return 'I' }
+    if c == 0x134 { return 'J' }
+    if c == 0x136 { return 'K' }
+    if c >= 0x139 && c <= 0x13E { return 'L' }
+    if c >= 0x143 && c <= 0x148 { return 'N' }
+    if c >= 0x14C && c <= 0x151 { return 'O' }
+    if c >= 0x154 && c <= 0x159 { return 'R' }
+    if c >= 0x15A && c <= 0x161 { return 'S' }
+    if c >= 0x162 && c <= 0x165 { return 'T' }
+    if c >= 0x168 && c <= 0x173 { return 'U' }
+    if c == 0x174 { return 'W' }
+    if c == 0x176 || c == 0x178 { return 'Y' }
+    if c >= 0x179 && c <= 0x17E { return 'Z' }
+    c
+}

@@ -1,0 +1,59 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Comptes</title>
+<style>
+  .hidden { display: none; }
+  .tall { height: 3000px; }
+  #cover { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.2); }
+</style>
+</head>
+<body>
+<h1>Elements</h1>
+<input id="name" value="old value">
+<input id="ghost" class="hidden">
+<input id="frozen" disabled>
+<div id="typed"></div>
+<nav>
+  <a href="#/comptes"><span class="icon"></span><span>Comptes</span></a>
+  <a href="#/transactions"><span>Transactions</span> <small>(3)</small></a>
+  <p id="split">Solde<!-- a comment does not split a text run --> total</p>
+  <p id="spaced"> CELI  (SM1) </p>
+</nav>
+<p id="notes">Total   Account
+  Value: <b>$1,234.56</b> <span class="hidden">secret</span></p>
+<button id="plain" type="button">Save</button>
+<button id="login" type="button">  Log   In  </button>
+<button id="off" type="button" disabled>Off</button>
+<div id="clicks">0</div>
+<table>
+  <tr class="row"><td>A1</td><td> A 2 </td></tr>
+  <tr class="row"><td>B1</td><td>B2</td></tr>
+</table>
+<div class="tall"></div>
+<button id="far" type="button">Far away</button>
+<div id="late-host"></div>
+<script>
+  let clicked = 0;
+  for (const button of document.querySelectorAll('button')) {
+    button.addEventListener('click', () => {
+      clicked += 1;
+      document.getElementById('clicks').textContent = clicked + ' ' + button.id;
+    });
+  }
+  document.getElementById('name').addEventListener('input', (event) => {
+    document.getElementById('typed').textContent = 'typed:' + event.target.value;
+  });
+  setTimeout(() => {
+    document.getElementById('late-host').innerHTML = '<span id="late">Arrived</span>';
+  }, 400);
+  if (location.search.includes('cover')) {
+    const cover = document.createElement('div');
+    cover.id = 'cover';
+    document.body.appendChild(cover);
+    setTimeout(() => cover.remove(), 600);
+  }
+</script>
+</body>
+</html>

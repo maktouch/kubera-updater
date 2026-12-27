@@ -1,0 +1,22 @@
+namespace updater.text
+
+test "collapse_spaces trims and joins runs, including no-break spaces" {
+    assert collapse_spaces("  a \n\t b\u{00A0}\u{202F}c  ") == "a b c"
+    assert collapse_spaces("") == ""
+    assert collapse_spaces(" \n ") == ""
+}
+
+test "trim keeps inner whitespace" {
+    assert trim("\u{00A0} a  b \n") == "a  b"
+    assert trim("abc") == "abc"
+    assert trim("   ") == ""
+}
+
+test "fold upper-cases and drops accents" {
+    assert fold("Reér (sm123)") == "REER (SM123)"
+    assert fold("Distribution en espèces") == "DISTRIBUTION EN ESPECES"
+    assert fold("Distribution réinvestie") == "DISTRIBUTION REINVESTIE"
+    assert fold("e\u{0301}") == "E"
+    assert fold("Šžÿ ç") == "SZY C"
+    assert fold("MICA - TFSA") == "MICA - TFSA"
+}

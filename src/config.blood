@@ -1,0 +1,148 @@
+namespace updater.config
+
+pub const DEFAULT_MICA_LOGIN_URL: str = "https://portailmica.com/login"
+pub const DEFAULT_GOPEER_LOGIN_URL: str = "https://my.gopeer.ca/auth/login"
+pub const DEFAULT_BROWSER_TIMEOUT_MS: u64 = 45000
+
+/// Every name `load` reads, from the environment first and `.env` second.
+priv const NAMES: [str; 14] = [
+    "KUBERA_API_KEY", "KUBERA_SECRET", "KUBERA_PORTFOLIO_ID",
+    "MICA_USERNAME", "MICA_PASSWORD", "GOPEER_USERNAME", "GOPEER_PASSWORD",
+    "MICA_LOGIN_URL", "GOPEER_LOGIN_URL",
+    "BROWSER_TIMEOUT_MS", "PLAYWRIGHT_TIMEOUT_MS",
+    "BROWSER_HEADLESS", "BROWSER_NO_SANDBOX", "BROWSER_PATH",
+]
+
+pub struct Config {
+    pub kubera_api_key: str
+    pub kubera_secret: str
+    /// `.None` picks the first portfolio Kubera lists.
+    pub kubera_portfolio_id: Option<str>
+    pub mica_username: str
+    pub mica_password: str
+    pub gopeer_username: str
+    pub gopeer_password: str
+    pub mica_login_url: str
+    pub gopeer_login_url: str
+    /// How long each browser step may take.
+    pub browser_timeout_ms: u64
+    pub browser_headless: bool
+    /// Runs Chrome without its sandbox, for hosts where the sandbox cannot start.
+    pub browser_no_sandbox: bool
+    /// The Chrome executable; `.None` searches the usual install locations.
+    pub browser_path: Option<str>
+}
+
+/// Reads the settings from the environment, filling what it lacks from `.env` in the current
+/// directory. A variable that is set, even to nothing, is never replaced by `.env`.
+pub fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { updater.Failure } {
+    let values = if std.sys.Fs.exists(".env") ?? false {
+        parse_dotenv(std.sys.Fs.read_text(".env") ?? "")
+    } else {
+        Map.new<str, str>()
+    }
+    for name in NAMES {
+        if std.sys.Env.var(name) is .Some(value) {
+            values.insert(name.clone(), value)
+        }
+    }
+    from_values(values)?
+}
+
+/// Checks `values` and applies the defaults. Fails with every problem at once.
+pub fn from_values(values: Map<str, str>) -> Config fails { updater.Failure } {
+    let problems: Vec<str> = []
+
+    let timeout_text = match values.lookup("BROWSER_TIMEOUT_MS") {
+        .Some(text) => Option.Some(text)
+        .None => values.lookup("PLAYWRIGHT_TIMEOUT_MS")
+    }
+    let timeout_ms = match timeout_text {
+        .Some(text) => {
+            let parsed = std.num.parse_u64(updater.text.trim(text)) ?? 0
+            if parsed == 0 { problems.push("BROWSER_TIMEOUT_MS must be a positive whole number") }
+            parsed
+        }
+        .None => DEFAULT_BROWSER_TIMEOUT_MS
+    }
+
+    let config = Config {
+        kubera_api_key: required(values, "KUBERA_API_KEY", mut problems)
+        kubera_secret: required(values, "KUBERA_SECRET", mut problems)
+        kubera_portfolio_id: optional(values, "KUBERA_PORTFOLIO_ID")
+        mica_username: required(values, "MICA_USERNAME", mut problems)
+        mica_password: required(values, "MICA_PASSWORD", mut problems)
+        gopeer_username: required(values, "GOPEER_USERNAME", mut problems)
+        gopeer_password: required(values, "GOPEER_PASSWORD", mut problems)
+        mica_login_url: url(values, "MICA_LOGIN_URL", DEFAULT_MICA_LOGIN_URL, mut problems)
+        gopeer_login_url: url(values, "GOPEER_LOGIN_URL", DEFAULT_GOPEER_LOGIN_URL, mut problems)
+        browser_timeout_ms: timeout_ms
+        browser_headless: flag(values, "BROWSER_HEADLESS", true)
+        browser_no_sandbox: flag(values, "BROWSER_NO_SANDBOX", false)
+        browser_path: optional(values, "BROWSER_PATH")
+    }
+
+    if problems.len() > 0 {
+        fail updater.Failure { message: "Invalid environment configuration: ${std.text.join(problems, "; ")}" }
+    }
+    config
+}
+
+/// Reads `KEY=value` lines. Skips blank lines and `#` comments, allows a leading `export`,
+/// and takes a value in single, double or back quotes as written (`\n` and `\r` are expanded
+/// inside double quotes). An unquoted value ends at a `#`. A value cannot span lines.
+pub fn parse_dotenv(text: str) -> Map<str, str> {
+    let values = Map.new<str, str>()
+    for raw_line in text.lines() {
+        let line = updater.text.trim(raw_line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("export ") { line = updater.text.trim(line[7..line.len()]) }
+        let eq = line.find("=") ?? continue
+        let key = updater.text.trim(line[0..eq])
+        if key.is_empty() { continue }
+        values.insert(key, dotenv_value(updater.text.trim(line[(eq + 1)..line.len()])))
+    }
+    values
+}
+
+priv fn dotenv_value(text: str) -> str {
+    if text.len() >= 2 {
+        let quote = text.byte(0)
+        if quote == '"' || quote == '\'' || quote == '`' {
+            let mark = if quote == '"' { "\"" } else if quote == '\'' { "'" } else { "`" }
+            let close = text.find_from(mark, 1) ?? 0
+            if close > 0 {
+                let inner = text[1..close].clone()
+                if quote == '"' { return inner.replace("\\n", "\n").replace("\\r", "\r") }
+                return inner
+            }
+        }
+    }
+    let end = text.find("#") ?? text.len()
+    updater.text.trim(text[0..end])
+}
+
+priv fn required(values: Map<str, str>, name: str, mut problems: Vec<str>) -> str {
+    let value = values.lookup(name) ?? ""
+    if value.is_empty() { problems.push("$name is required") }
+    value
+}
+
+priv fn optional(values: Map<str, str>, name: str) -> Option<str> {
+    let value = updater.text.trim(values.lookup(name) ?? "")
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+priv fn url(values: Map<str, str>, name: str, fallback: str, mut problems: Vec<str>) -> str {
+    let .Some(value) = values.lookup(name) else { return fallback.clone() }
+    let valid = try { let _ = std.url.parse_view(value)?; true } catch { std.Malformed { .. } => false }
+    if !valid { problems.push("$name must be a URL") }
+    value
+}
+
+/// Off only for `0`, `false` and `no`, in any letter case.
+priv fn flag(values: Map<str, str>, name: str, fallback: bool) -> bool {
+    let .Some(value) = values.lookup(name) else { return fallback }
+    let lower = std.text.lower(value)
+    !(lower == "0" || lower == "false" || lower == "no")
+}

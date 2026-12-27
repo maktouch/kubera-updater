@@ -1,0 +1,10 @@
+namespace updater
+
+/// Where and as whom to sign in to a platform.
+pub struct Login {
+    pub url: str
+    pub username: str
+    pub password: str
+    /// How long each step in the browser may take.
+    pub timeout_ms: u64
+}

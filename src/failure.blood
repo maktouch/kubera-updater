@@ -1,0 +1,5 @@
+namespace updater
+
+/// The one error type of the worker: a message for the operator, like a thrown `Error`.
+@derive(Eq, Show)
+pub struct Failure { pub message: str }
